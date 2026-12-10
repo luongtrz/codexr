@@ -572,20 +572,20 @@ setup
 eq "plain 'codexr' starts codex once" "1" "$(lines)"
 has "plain 'codexr': uses the selected account" "acc1|" "$(cat "$FAKE_ARGS_LOG")"
 has "plain 'codexr': passes -c cli_auth_credentials_store=file" "-c cli_auth_credentials_store=file" "$(cat "$FAKE_ARGS_LOG")"
-has "plain 'codexr': passes default model gpt-6.1-terra" "-m gpt-6.1-terra" "$(cat "$FAKE_ARGS_LOG")"
-has "plain 'codexr': passes default effort xhigh" "-c model_reasoning_effort=xhigh" "$(cat "$FAKE_ARGS_LOG")"
+has "plain 'codexr': passes default model gpt-6.2-sol" "-m gpt-6.2-sol" "$(cat "$FAKE_ARGS_LOG")"
+has "plain 'codexr': passes default effort high" "-c model_reasoning_effort=high" "$(cat "$FAKE_ARGS_LOG")"
 
 # Override model
 setup
 "$CODEXR" -m custom-model >/dev/null 2>&1
 has "plain 'codexr': custom -m is passed" "-m custom-model" "$(cat "$FAKE_ARGS_LOG")"
-hasnt "plain 'codexr': default model omitted when -m given" "-m gpt-6.1-terra" "$(cat "$FAKE_ARGS_LOG")"
+hasnt "plain 'codexr': default model omitted when -m given" "-m gpt-6.2-sol" "$(cat "$FAKE_ARGS_LOG")"
 
 # Override effort
 setup
 "$CODEXR" -c model_reasoning_effort=low >/dev/null 2>&1
 has "plain 'codexr': custom effort is passed" "-c model_reasoning_effort=low" "$(cat "$FAKE_ARGS_LOG")"
-hasnt "plain 'codexr': default effort omitted when override given" "-c model_reasoning_effort=xhigh" "$(cat "$FAKE_ARGS_LOG")"
+hasnt "plain 'codexr': default effort omitted when override given" "-c model_reasoning_effort=high" "$(cat "$FAKE_ARGS_LOG")"
 
 # Refreshed login written back
 setup
