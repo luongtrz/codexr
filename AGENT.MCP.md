@@ -173,7 +173,7 @@ On exit 4 (login), stop and tell the user to log in again. On exit 5, stop and r
 | `CODEX_HOME` | `~/.codex` | codex home directory |
 | `CODEXR_BIN` | `codex` | codex binary |
 | `CODEXR_MODEL` | `gpt-6.2-sol` | default model for codex-run and codex-task |
-| `CODEXR_EFFORT` | `high` | default reasoning effort for codex-run and codex-task |
+| `CODEXR_EFFORT` | `xhigh` | default reasoning effort for codex-run and codex-task |
 | `CODEXR_TZ` | `UTC-7` (UTC+7) | time zone for displayed times |
 | `CODEXR_COLOR` | `auto` | `auto`, `always` or `never` |
 | `CODEXR_TEST_TIMEOUT` | `120` | seconds an account may take in `codexr test` |
