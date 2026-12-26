@@ -98,10 +98,13 @@ codexr help [command]        # Overview or details of one command
 
 ## AI Agent Orchestration
 
-`codexr` includes an orchestrator skill in `skills/codex/` designed for AI agents (Claude Code, etc.) to delegate coding and investigation tasks to `codex` as a sub-agent.
+`codexr` includes two orchestrator skills designed for AI agents (Claude Code, etc.) to delegate work to `codex` as a sub-agent:
+
+- `skills/codex-review/` (`/codex-review`): read-only review and investigation via `codex-run`, model `gpt-6.2-sol`, effort `high`.
+- `skills/codex-fix/` (`/codex-fix`): implement features and fixes via `codex-task`, model `gpt-6.1-terra`, effort `high`.
 
 For complete setup instructions, see:
-- [docs/agent-setup.md](docs/agent-setup.md): Complete guide to installing `skills/codex` and configuring AI orchestrators.
+- [docs/agent-setup.md](docs/agent-setup.md): Complete guide to installing the two skills and configuring AI orchestrators.
 - [AGENT.MCP.md](AGENT.MCP.md): Agent setup and verification protocol.
 
 ---
@@ -152,7 +155,7 @@ For complete setup instructions, see:
 ## Documentation
 
 - [docs/reference.md](docs/reference.md): In-depth technical architecture, full command specifications, platform details, environment variables, known limitations.
-- [docs/agent-setup.md](docs/agent-setup.md): Complete guide to installing `skills/codex` and configuring AI orchestrators.
+- [docs/agent-setup.md](docs/agent-setup.md): Complete guide to installing the two skills and configuring AI orchestrators.
 - [AGENT.MCP.md](AGENT.MCP.md): Guide for AI agents installing and verifying `codexr`.
 
 ---
@@ -164,7 +167,7 @@ For complete setup instructions, see:
 - `install.sh`: Unified installer (supports both local execution and `curl ... | bash` piping).
 - `platforms/linux/`: Linux platform backend and install script.
 - `platforms/windows/`: Windows platform backend (Git Bash + `.cmd` wrappers, install script).
-- `skills/codex/`: AI agent skill for delegating tasks via `codex-task` and `codex-run`.
+- `skills/codex-review/`, `skills/codex-fix/`: AI agent skills for delegating tasks via `codex-run` and `codex-task`.
 - `templates/`: Templates used by `codex-task` (`hard-rules.txt`, `codex-task.conf.example`).
 - `docs/`: Technical reference (`reference.md`), orchestrator guide (`agent-setup.md`), design contract (`design.md`).
 - `test/`: Test runner (`run.sh`), shared core suite (`core.sh`), and platform suites (`linux.sh`, `windows.sh`).

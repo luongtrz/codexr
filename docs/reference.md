@@ -11,7 +11,7 @@ Works exclusively with the official `codex` binary by swapping authentication cr
 Provides three commands in `bin/`:
 
 - `codexr`: manage slots, inspect quota, switch accounts. Starts interactive `codex` with the selected account.
-- `codex-run`: run a headless `codex exec` task and automatically switch accounts on usage limit exhaustion, resuming the same conversation thread. Primarily called by an AI orchestrator via the `codex` skill; see [codex-run](#codex-run-for-ai-agents).
+- `codex-run`: run a headless `codex exec` task and automatically switch accounts on usage limit exhaustion, resuming the same conversation thread. Primarily called by an AI orchestrator via the `codex-review` and `codex-fix` skills; see [codex-run](#codex-run-for-ai-agents).
 - `codex-task`: run an end-to-end implement task in a dedicated git worktree, check scope, and clean up; see [codex-task](#codex-task-for-ai-agents).
 
 ## Installation
@@ -31,7 +31,7 @@ bash platforms/linux/install.sh        # Linux: creates symlinks in ~/.local/bin
 bash platforms/windows/install.sh      # Windows: creates Git Bash + .cmd wrappers in ~/.local/bin
 ```
 
-The install scripts only create symlinks or wrappers; they never log in or read token files. After installation, `codexr help` should work and `bash test/run.sh` should pass without needing any login. For installing the `codex` skill and orchestrator rules, see [docs/agent-setup.md](agent-setup.md).
+The install scripts only create symlinks or wrappers; they never log in or read token files. After installation, `codexr help` should work and `bash test/run.sh` should pass without needing any login. For installing the skills and orchestrator rules, see [docs/agent-setup.md](agent-setup.md).
 
 ### Repository layout
 
@@ -40,7 +40,7 @@ The install scripts only create symlinks or wrappers; they never log in or read 
 - `install.sh`: unified root installer (auto-detects OS via `uname -s`).
 - `platforms/linux/`: `platform.sh` (Linux invocation layer: `setsid`, detached execution) and `install.sh` (symlink installer).
 - `platforms/windows/`: `platform.sh` (Git Bash invocation layer: path conversion with `cygpath -m`, process tree termination with `taskkill`, CRLF handling for `jq`) and `install.sh` (writes bash and `.cmd` batch wrappers).
-- `skills/codex/`: the `codex` skill (`SKILL.md` and `references/`) for AI orchestrators (Claude Code, etc.).
+- `skills/codex-review/`, `skills/codex-fix/`: the skills (`SKILL.md` and `references/`) for AI orchestrators (Claude Code, etc.).
 - `templates/`: runtime templates used by `codex-task` (`hard-rules.txt`, `codex-task.conf.example`).
 - `docs/`: design contract (`design.md`), technical reference (`reference.md`), and orchestrator setup guide (`agent-setup.md`).
 - `test/`: modular test suite (`run.sh` runner, `core.sh` platform-independent suite, `linux.sh` Linux suite, `windows.sh` Windows suite, and fake helpers `fake-codex`, `fake-codex-run`).
@@ -279,9 +279,9 @@ Multiple `codex-run` processes can run concurrently:
 ### Typical workflow
 
 1. Write the task specification to `<repo>/.codex-sessions/<task>.task.txt` (task description, plan, acceptance criteria).
-2. Run `codex-task run --name <task> --task <repo>/.codex-sessions/<task>.task.txt --scope 'paths' --model gpt-6.2-sol --effort xhigh` in the background.
+2. Run `codex-task run --name <task> --task <repo>/.codex-sessions/<task>.task.txt --scope 'paths' --model gpt-6.1-terra --effort high` in the background.
 3. Read `.codex-sessions/<task>.summary.txt` and inspect `git diff` in `.worktrees/codex-<task>`.
-4. For a correction round: write a follow-up task file and run `codex-task run --name <task> --resume --task fix.txt --scope 'paths' --model gpt-6.2-sol --effort xhigh` (resumes the same conversation thread from `.codex-sessions/<task>.jsonl` and implies `--reuse-worktree --no-setup`).
+4. For a correction round: write a follow-up task file and run `codex-task run --name <task> --resume --task fix.txt --scope 'paths' --model gpt-6.1-terra --effort high` (resumes the same conversation thread from `.codex-sessions/<task>.jsonl` and implies `--reuse-worktree --no-setup`).
 5. Reviewer verifies code and runs tests.
 6. Clean up with `codex-task rm <task> -f`.
 
@@ -373,7 +373,7 @@ Every `codex-task run` that completes summary output appends a tab-separated row
 
 ## Skill `codex` and orchestrator setup
 
-`skills/codex/` contains the `codex` skill (`SKILL.md` and `references/`), and [docs/agent-setup.md](agent-setup.md) contains the recommended orchestrator configuration and role-split rules.
+`skills/codex-review/` (read-only, `gpt-6.2-sol` high) and `skills/codex-fix/` (implement, `gpt-6.1-terra` high) contain the orchestrator skills, and [docs/agent-setup.md](agent-setup.md) contains the recommended orchestrator configuration and role-split rules.
 
 The `HARD RULES` template for implement tasks is in `templates/hard-rules.txt` (automatically appended by `codex-task`), and configuration examples live in `templates/codex-task.conf.example`.
 

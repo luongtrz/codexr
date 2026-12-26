@@ -17,7 +17,7 @@ Using several accounts this way may conflict with OpenAI's terms of service for 
 1. Never read, print, `cat`, `grep`, open or copy these: `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`), any file under `$CODEX_HOME/accounts/`, and `accounts/.last-token.bak`. Allowed: `test -f`, `stat -c %Y` (modification time), and listing slot file names.
 2. Do not log in to OpenAI. Do not run `codexr save`, `forget`, `rename`, `use`, `rotate`, `cooldown`, `clear` or `test` unless the user asks for that action in this conversation. `codexr test` sends real requests and spends quota.
 3. Never modify slot files directly. Always use `codexr` commands (`codexr`, `codexr run ...`, `codex-run`, `codex-task`).
-4. Do not overwrite, move or delete any file outside the clone and the three commands you install. That includes `~/.claude/CLAUDE.md`, an existing `~/.claude/skills/codex`, and any existing file in the bin directory. Show the diff and ask first.
+4. Do not overwrite, move or delete any file outside the clone and the three commands you install. That includes `~/.claude/CLAUDE.md`, an existing `~/.claude/skills/codex-review` or `~/.claude/skills/codex-fix`, and any existing file in the bin directory. Show the diff and ask first.
 5. Do not commit, push, change git remotes, or edit the user's shell profile.
 6. Do not uninstall, and do not delete `~/.codex/accounts/`, unless the user asks in this conversation.
 7. If a step opens a browser or asks for authentication, stop and hand it to the user.
@@ -57,7 +57,7 @@ fi
 git -C "$REPO" log --oneline -1
 ```
 
-The repository has these folders: `bin/` (the three commands), `lib/` (shared defaults), `install.sh` (unified installer), `platforms/linux/` and `platforms/windows/` (platform code and install scripts), `skills/codex/` (orchestrator skill), `templates/`, `docs/`, `test/`.
+The repository has these folders: `bin/` (the three commands), `lib/` (shared defaults), `install.sh` (unified installer), `platforms/linux/` and `platforms/windows/` (platform code and install scripts), `skills/codex-review/` and `skills/codex-fix/` (orchestrator skills), `templates/`, `docs/`, `test/`.
 
 ## 4. Install the commands
 
@@ -127,20 +127,23 @@ These steps need the user's ChatGPT account and a browser. Explain them, then wa
 
 After the user confirms the saves, you may run `codexr list -c`. It prints the saved numbers without starting codex. Do not run `codexr list` without asking, because it probes quota across accounts.
 
-## 7. Optional: the `codex` skill
+## 7. Optional: the `codex-review` and `codex-fix` skills
 
-Install this only if the user runs Claude Code or another AI orchestrator on this machine and wants the `codex` skill (see [docs/agent-setup.md](docs/agent-setup.md)). The skill tells the orchestrator how to hand work to codex through `codex-task` and `codex-run`.
+Install this only if the user runs Claude Code or another AI orchestrator on this machine and wants these skills (see [docs/agent-setup.md](docs/agent-setup.md)). They tell the orchestrator how to hand work to codex: `codex-review` through `codex-run`, `codex-fix` through `codex-task`.
 
 ```bash
-SKILL="$HOME/.claude/skills/codex"
-if [ -e "$SKILL" ]; then
-  diff -r "$REPO/skills/codex" "$SKILL" && echo "skill already identical"
-else
-  mkdir -p "$HOME/.claude/skills" && cp -r "$REPO/skills/codex" "$SKILL" && echo "skill installed"
-fi
+mkdir -p "$HOME/.claude/skills"
+for name in codex-review codex-fix; do
+  SKILL="$HOME/.claude/skills/$name"
+  if [ -e "$SKILL" ]; then
+    diff -r "$REPO/skills/$name" "$SKILL" && echo "$name already identical"
+  else
+    cp -r "$REPO/skills/$name" "$SKILL" && echo "$name installed"
+  fi
+done
 ```
 
-If a different skill is already there, show the diff and ask. Do not touch `~/.claude/CLAUDE.md`: it belongs to the user.
+If a different skill is already there, show the diff and ask. An older install may also have `~/.claude/skills/codex`, which these two replace: ask before removing it. Do not touch `~/.claude/CLAUDE.md`: it belongs to the user.
 
 ## 8. What the commands do
 

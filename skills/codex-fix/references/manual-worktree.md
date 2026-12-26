@@ -24,7 +24,7 @@ Read this only if `codex-task` cannot be used directly. This is the exact proces
 4. **Run via `codex-run`:**
    Execute in the background and wait for the completion notification:
    ```bash
-   codex-run --prompt "$REPO/.codex-sessions/<task>.prompt.txt" --add-dir "$WT" --log "$REPO/.codex-sessions/<task>.jsonl"
+   codex-run --prompt "$REPO/.codex-sessions/<task>.prompt.txt" --add-dir "$WT" --log "$REPO/.codex-sessions/<task>.jsonl" --model gpt-6.1-terra --effort high
    ```
 
 5. **Verify yourself in `$WT`:**

@@ -65,5 +65,5 @@ The user does not need to type "continue" after re-logging in; detect it and res
 2. Watch for credential updates via `stat -c %Y "$CODEX_HOME/auth.json"` (never read the file contents) or monitor `codexr list`.
 3. Confirm with `codexr list` (0 tokens) that the account is active and ready.
 4. Resume the stopped task:
-   - For an implement task: `codex-task run --name <task> --resume --task <repo>/.codex-sessions/<task>.task.txt --scope '<pathspec>'`
-   - For a read-only explore task: `codex-run --prompt "$PROMPT" --add-dir "$REPO" --log "$LOG" --conversation <thread_id> --sandbox read-only`
+   - For an implement task: `codex-task run --name <task> --resume --task <repo>/.codex-sessions/<task>.task.txt --scope '<pathspec>' --model gpt-6.1-terra --effort high`
+   - For a read-only explore task: `codex-run --prompt "$PROMPT" --add-dir "$REPO" --log "$LOG" --conversation <thread_id> --sandbox read-only --model gpt-6.2-sol --effort high`

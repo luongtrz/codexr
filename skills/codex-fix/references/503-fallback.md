@@ -2,7 +2,7 @@
 
 Read this when a `codex-run` or `codex-task` session ends with a server error, stream timeout, or unexpected failure (exit code 1), or when a running session appears stalled.
 
-Unlike usage-limit errors (which trigger automatic account rotation to another slot in the pool), server-side errors or capacity issues (e.g. HTTP 500, 502, 503, 504, or stream disconnects) are upstream service issues. Codex shares a single quota pool across models, and default model `gpt-6.2-sol` with reasoning effort `xhigh` remains the standard configuration; do NOT switch models on an outage unless the user explicitly instructs you to do so.
+Unlike usage-limit errors (which trigger automatic account rotation to another slot in the pool), server-side errors or capacity issues (e.g. HTTP 500, 502, 503, 504, or stream disconnects) are upstream service issues. Codex shares a single quota pool across models, and the model and effort set by the skill stay the standard configuration (`codex-fix`: `gpt-6.1-terra` high; `codex-review`: `gpt-6.2-sol` high); do NOT switch models on an outage unless the user explicitly instructs you to do so.
 
 ## When to retry
 
@@ -10,11 +10,11 @@ Unlike usage-limit errors (which trigger automatic account rotation to another s
    - First check `changed files:` and `codex report:` in the summary or `.codex-sessions/<task>.summary.txt`. If the edits are complete and the report is clear, inspect the diff and run tests yourself instead of re-running.
    - If changes are incomplete, wait ~30–60 seconds and resume the session using `--resume`:
      ```bash
-     codex-task run --name <task> --resume --task <repo>/.codex-sessions/<task>.task.txt --scope '<pathspec>'
+     codex-task run --name <task> --resume --task <repo>/.codex-sessions/<task>.task.txt --scope '<pathspec>' --model gpt-6.1-terra --effort high
      ```
      For a read-only exploration task with `codex-run`, resume with:
      ```bash
-     codex-run --prompt "$PROMPT" --add-dir "$REPO" --log "$LOG" --conversation <thread_id> --sandbox read-only
+     codex-run --prompt "$PROMPT" --add-dir "$REPO" --log "$LOG" --conversation <thread_id> --sandbox read-only --model gpt-6.2-sol --effort high
      ```
 
 2. **Stalled sessions:**
