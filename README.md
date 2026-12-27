@@ -71,7 +71,8 @@ AI agents installing this repository should follow [AGENT.MCP.md](AGENT.MCP.md).
 codexr list                  # Measure every account's quota and show a table (* = selected; 0 tokens)
 codexr list -c               # Print cached quota data without calling codex (--cached)
 codexr list -w               # Disable responsive table; always print all columns at full width (--wide)
-codexr use <name>            # Switch to slot <name>
+codexr use <name>            # Switch to slot <name> (restarts the codex background server if running)
+codexr share                 # Make every account see every session (use, rotate and run do it already)
 codexr save <name>           # Save current login as slot <name>
 codexr swapui <n1> <n2>      # Swap UI display order of two accounts in 'codexr list' (--reset to restore)
 codexr rename <old> <new>    # Rename a slot (saved login, cooldown, and quota data move with it)
@@ -144,6 +145,9 @@ For complete setup instructions, see:
    codexr use acc1     # Switch to acc1
    codexr use acc2     # Switch to acc2
    ```
+   Newer codex versions need two extra things, and `codexr` does both on every switch:
+   - A background server (`codex app-server daemon`) keeps the login it read in memory, so it is restarted. Running turns get codex's shutdown grace period to finish and open terminals reconnect by themselves. Opt out with `CODEXR_DAEMON_RESTART=0`.
+   - A session is hidden from `codex resume` under any account but the one that made it, so that mark is removed from the session files: every account sees every session. Resuming a session under another account sends its history to OpenAI under that account. Opt out with `CODEXR_SHARE_SESSIONS=0`.
 
 5. **Run automated tasks with automatic failover:**
    ```bash

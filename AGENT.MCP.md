@@ -151,6 +151,8 @@ If a different skill is already there, show the diff and ask. An older install m
 - `codexr list`: measure every saved account via app-server probe (0 tokens). `codexr list -c`: show the saved numbers only.
 - `codexr use <name>`: select an account. `codexr active`: print the selected one.
 - `codexr next`: print the ready account whose weekly limit resets soonest. Exit 3 when every account is on cooldown.
+- `codexr share`: make every account see every session (`use`, `rotate` and `run` already do).
+- A login change (`use`, `rotate`, `forget`) restarts a running codex background server; open codex terminals reconnect by themselves.
 - `codexr rotate`: for the user's interactive codex that ran out of quota. It cools the current account down and switches to the next ready account.
 - `codex-run --prompt FILE --add-dir DIR --log FILE.jsonl`: run one headless codex task. On a usage limit error, it switches accounts and resumes the same conversation (`codex exec resume <thread_id>`). Exit codes: 0 done, 1 other failure, 2 bad arguments, 4 login error, 5 every account out of quota, 6 too many switches.
 - `codex-task run --name NAME --task FILE --scope PATH`: run one implement task in its own git worktree. Read `codex-task --help` before using it.

@@ -97,6 +97,7 @@ codexr list [-c] [-w]           # measure real quota of all accounts and print t
 codexr list -c                  # print cached numbers without calling codex (fast)
 codexr list -w                  # wide output; keep PLAN column even on narrow terminals
 codexr use <name>               # switch to slot <name>
+codexr share                    # make every account see every session
 codexr rotate [<duration>]      # interactive codex ran out of quota: cool down active account + switch to next ready account
 codexr cooldown <name> [<time>] # mark account on cooldown (omitted duration probes app-server for resetsAt; or e.g. 4h13m)
 codexr clear <name>             # clear an account's cooldown
@@ -121,12 +122,34 @@ When `codex` reports that a usage limit has been reached, exit `codex` (a runnin
 
 ```bash
 codexr rotate        # cool down current account (probes reset time or uses duration) + switch to next ready account
-codexr               # reopen codex with the new account
+codexr run resume --last   # continue the last session with the new account
 ```
 
 - `codexr rotate [<duration>]` accepts a duration (e.g. `codexr rotate 4h13m`, `90` seconds, `1d2h`, or a string containing `Resets in ...`).
 - When `<duration>` is omitted, `codexr rotate` probes the account's quota via the `app-server` to obtain the exact `resetsAt` timestamp (falling back to 5 hours if unparseable).
 - If every account in the pool is on cooldown, it exits with code `3` without changing credentials and reports the earliest reset time on stderr.
+
+## Switching accounts with newer codex: background server and sessions
+
+Seen with codex 0.180.0; both steps do nothing on a codex that has neither feature.
+
+### The background server
+
+The interactive `codex` is a client of one long-lived `codex app-server` daemon, which reads `auth.json` when it starts and keeps the login in memory. Replacing the file does not change the account it uses. After `use` (also from `rotate` and `codex-run` failover), `forget`, and `del` of the account in use, `codexr` asks `codex app-server daemon version` whether a server is running and, if so, runs `codex app-server daemon restart`:
+
+- codex lets running turns finish for up to its shutdown grace period (60 seconds by default), then stops them.
+- Open terminals reconnect to the new server by themselves and continue their session with the new account.
+- A server that is not running is never started.
+- From inside a codex session (`CODEX_THREAD_ID` set) the restart is skipped with a note, because it would stop the shell that runs `codexr`.
+- `CODEXR_DAEMON_RESTART=0` turns it off.
+
+A codex started with `-c` settings, such as `codexr` / `codexr run`, does not use the server: it reads the login when it starts, so reopen it after a switch.
+
+### One session history for every account
+
+codex marks a new session with the login that made it (`"account_scoped":true` plus the creator IDs in the first line of the rollout file) and `codex resume` then lists it only under that account. `codexr share` renames that key to `"account_shared"`, which codex ignores, so the session counts as shared, like sessions from older versions. The new key has the same length, so byte offsets codex keeps into the file stay valid, and the file's mtime is restored. It covers `$CODEX_HOME/sessions` and `archived_sessions`.
+
+`use`, `rotate` and `run` (before and after codex) do this automatically; `CODEXR_SHARE_SESSIONS=0` stops that. A session made by a codex started without `codexr` stays private to its account until the next such command. Resuming a session under another account sends its history to OpenAI under that account. To undo, rename `"account_shared":true` back to `"account_scoped":true`.
 
 ## `codexr list`: inspecting quota
 
@@ -363,6 +386,8 @@ Every `codex-task run` that completes summary output appends a tab-separated row
 | `CODEXR_TZ` | `UTC-7` (UTC+7) | Time zone for displayed timestamps |
 | `CODEXR_NOW` | current epoch | Test hook: override current epoch timestamp |
 | `CODEXR_COLOR` | `auto` | Table colour output: `auto`, `always`, or `never` |
+| `CODEXR_DAEMON_RESTART` | `1` | `0`: do not restart the codex background server after a login change |
+| `CODEXR_SHARE_SESSIONS` | `1` | `0`: `use`, `rotate` and `run` leave each session visible only to the account that made it |
 | `CODEXR_TEST_TIMEOUT` | `120` | Per-account timeout in seconds for `codexr test` |
 | `CODEXR_TEST_EFFORT` | `low` | Reasoning effort level for `codexr test` |
 | `CODEXR_PROBE_TIMEOUT` | `30` | Timeout in seconds for app-server quota probe |
@@ -390,6 +415,6 @@ The test suites run against mock environments using fake tokens and fake binarie
 
 ## Known limitations
 
-- Running interactive `codex` processes retain credentials in memory; restart `codex` after switching accounts with `codexr use`.
+- A `codex` that does not use the background server keeps its credentials in memory; reopen it after switching accounts with `codexr use`.
 - `codex-run` stops `codex` and resumes conversation threads using `codex exec resume` rather than hot-swapping credentials in-flight.
 - Parallel `codex-run` processes share the live credential pool on a best-effort basis.

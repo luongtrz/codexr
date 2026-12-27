@@ -261,6 +261,62 @@ slots() { # sorted slot names
 
 cooldown_until() { jq -r --arg n "$1" '.cooldown[$n] // 0' "$STATE"; }
 
+# --- the codex background server -------------------------------------------------------------------------------------
+# Newer codex runs its sessions in one long-lived 'codex app-server' daemon that keeps the login it read in memory: after the
+# login changes it must be restarted, or 'codex' keeps using the old account. codex lets running turns finish first (up to its
+# shutdown grace period) and open terminals reconnect by themselves. A daemon that is not running is never started.
+daemon_reload() {
+  [ "${CODEXR_DAEMON_RESTART:-1}" != 0 ] || return 0
+  command -v "$CODEXR_BIN" >/dev/null || return 0
+  "$CODEXR_BIN" app-server daemon version </dev/null >/dev/null 2>&1 || return 0
+  # restarting from a shell that the daemon itself runs would stop that shell, and this codexr with it
+  if [ -n "${CODEX_THREAD_ID:-}" ]; then
+    echo "codexr: running inside a codex session, so the codex background server was not restarted; do it afterwards with: codex app-server daemon restart" >&2
+    return 0
+  fi
+  echo "codexr: restarting the codex background server so it uses the new login (waits for running turns)..." >&2
+  "$CODEXR_BIN" app-server daemon restart </dev/null >/dev/null 2>&1 ||
+    echo "codexr: the restart failed; run: codex app-server daemon restart" >&2
+}
+
+# --- one session history for every account ---------------------------------------------------------------------------
+# Newer codex marks each new session with the login that made it ("account_scoped":true in the first line of its rollout file)
+# and hides it from 'codex resume' under every other account. Renaming that key makes codex treat the session as shared, like
+# the sessions of older versions. "shared" is exactly as long as "scoped", so the byte offsets codex keeps into the file stay
+# valid; the file's mtime is kept (the resume picker's "Updated" order).
+share_sessions() {
+  local d off f ref n=0
+  SHARED_COUNT=0
+  local -a dirs=()
+  for d in "$CODEX_HOME/sessions" "$CODEX_HOME/archived_sessions"; do
+    if [ -d "$d" ]; then dirs+=("$d"); fi
+  done
+  if [ "${#dirs[@]}" -gt 0 ]; then
+    ref="$(mktemp)" || return 0
+    while IFS=$'\t' read -r off f; do
+      touch -r "$f" "$ref" || continue
+      printf 'shared' | dd of="$f" bs=1 seek="$off" conv=notrunc 2>/dev/null || continue
+      touch -r "$ref" "$f" || true
+      n=$((n + 1))
+    done < <(find "${dirs[@]}" -type f -name 'rollout-*.jsonl' -exec env LC_ALL=C awk '
+      FNR == 1 { i = index($0, "\"account_scoped\":true"); if (i) printf "%d\t%s\n", i + 8, FILENAME; nextfile }' {} +)
+    rm -f "$ref"
+  fi
+  SHARED_COUNT=$n
+  if [ "$n" -gt 0 ]; then echo "codexr: $n session(s) are now visible to every account" >&2; fi
+}
+
+# share_sessions unless CODEXR_SHARE_SESSIONS=0; used by the commands that do it on the side
+auto_share() {
+  if [ "${CODEXR_SHARE_SESSIONS:-1}" != 0 ]; then share_sessions || true; fi
+}
+
+cmd_share() {
+  [ $# -eq 0 ] || die "usage: codexr share" 2
+  share_sessions
+  if [ "$SHARED_COUNT" -eq 0 ]; then echo "codexr: every session is already visible to every account"; fi
+}
+
 cmd_save() {
   [ $# -eq 1 ] || die "usage: codexr save <name>"
   valid_name "$1"; need_jq
@@ -300,6 +356,8 @@ cmd_use() {
   lock_release
   state_update '.active=$n' --arg n "$1"
   echo "switched to account '$1'"
+  auto_share
+  daemon_reload
 }
 
 cmd_cooldown() {
@@ -384,6 +442,7 @@ cmd_del() {
   lock_release
   if [ "$is_live" = 1 ]; then
     echo "deleted account '$name' (and cleared active login)"
+    daemon_reload
   else
     echo "deleted account '$name'"
   fi
@@ -508,7 +567,7 @@ cmd_rotate() {
   local nxt
   if ! nxt="$(cmd_next -v)"; then return 3; fi
   cmd_use "$nxt"
-  echo "reopen with: codexr -c"
+  echo "reopen with: codexr run resume --last"
 }
 
 # When does an exhausted account become usable again? Prints the epoch: the weekly reset when the weekly window is the
@@ -992,8 +1051,10 @@ cmd_run() {
   cmd+=("$@")
 
   local rc=0
+  auto_share
   "${cmd[@]}" || rc=$?
   cmd_sync
+  auto_share
   exit "$rc"
 }
 
@@ -1297,6 +1358,7 @@ cmd_forget() {
   lock_release
   echo "login removed from this machine${cur:+ (still saved as slot '$cur')}; nothing was revoked at OpenAI."
   echo "run 'codexr' to log in to another account, then 'codexr save <name>'"
+  daemon_reload
 }
 
 usage() {
@@ -1321,6 +1383,7 @@ Commands:
   clear <name>             Remove an account's cooldown
   test [name...]           Send "Hi" to every account (uses a little real quota) to start each 5-hour window
   forget [-f]              Drop the login in use locally, so 'codexr' asks for a new login
+  share                    Make every account see every session (use, rotate and run do this already)
   sync                     Internal: write the live login back into its slot
   help [command]           This overview, or the details of one command
 
@@ -1335,7 +1398,9 @@ Environment:  CODEX_HOME (default ~/.codex) | CODEXR_BIN (default codex) |
               CODEXR_MODEL (default ${CODEXR_DEFAULT_MODEL}) | CODEXR_EFFORT (default ${CODEXR_DEFAULT_EFFORT}) |
               CODEXR_TZ (default UTC-7, i.e. UTC+7) | CODEXR_COLOR=auto|always|never (also NO_COLOR) |
               CODEXR_TEST_TIMEOUT (default 120) | CODEXR_TEST_EFFORT (default low) |
-              CODEXR_PROBE_TIMEOUT
+              CODEXR_PROBE_TIMEOUT |
+              CODEXR_DAEMON_RESTART=0 (leave the codex background server alone) |
+              CODEXR_SHARE_SESSIONS=0 (keep each session visible only to the account that made it)
 Files:        \$CODEX_HOME/accounts/<name>.json (slots), accounts/state.json (active account, cooldowns,
               last measured quota), accounts/.last-token.bak (auth file replaced by the last 'use')
 Also:         codex-run --help   (runs a codex task headless with automatic account rotation)
@@ -1363,7 +1428,12 @@ Switch to slot <name>. The login currently in use is first written back to the s
 account identity, so tokens that codex refreshed in place are not lost). A login that matches no slot is never
 written into any slot; it stays in accounts/.last-token.bak.
 
-A running codex keeps its old credentials: reopen codex after switching.
+If the codex background server ('codex app-server daemon') is running it is restarted so that 'codex' uses the new
+account: running turns get codex's shutdown grace period to finish and open terminals reconnect by themselves. A codex that
+does not use the server (for example one started with 'codexr') keeps its old login: reopen it. CODEXR_DAEMON_RESTART=0
+skips the restart.
+
+Sessions made under any account are also made visible to every account (see 'codexr help share').
 EOF
       ;;
     swapui) cat <<'EOF'
@@ -1465,7 +1535,7 @@ Usage: codexr rotate [<duration>]
 For when an interactive codex runs out of quota: put the active account on cooldown and switch to the next ready one.
 Pass <duration> (for example 4h13m) to set the cooldown duration; if omitted, probes the quota or uses default 5h.
 
-Then reopen codex with the new account.
+Then reopen codex with the new account ('codexr run resume --last' continues the last session).
 Exit code 3, and no switch, if every account is on cooldown.
 EOF
       ;;
@@ -1519,6 +1589,17 @@ until you run 'codexr save <name>' (or pass -f / --force). It also clears the "a
 codex-run refuses to start (exit 4) until a login exists again. Do not forget while a codex-run is running.
 EOF
       ;;
+    share) cat <<'EOF'
+Usage: codexr share
+
+Newer codex hides a session from 'codex resume' unless you are logged in with the account that made it. This removes that
+mark ("account_scoped") from the first line of every session file in $CODEX_HOME/sessions and archived_sessions, so every
+account can see and resume every session. Nothing else in the files changes, and their modification times are kept.
+
+'codexr use', 'rotate' and 'run' already do this; set CODEXR_SHARE_SESSIONS=0 to stop them. Resuming a session under
+another account sends its history to OpenAI under that account.
+EOF
+      ;;
     sync) cat <<'EOF'
 Usage: codexr sync
 
@@ -1551,6 +1632,7 @@ main() {
   case "$c" in save|list|ls|active|next|rotate) live_load ;; esac
   case "$c" in
     sync) cmd_sync "$@" ;;
+    share) cmd_share "$@" ;;
     save) cmd_save "$@" ;;
     use) cmd_use "$@" ;;
     swapui) cmd_swapui "$@" ;;

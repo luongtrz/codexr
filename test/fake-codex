@@ -20,6 +20,8 @@
 #   FAKE_AUTH               when 1, exec fails immediately with a refresh token invalid login error
 #   FAKE_HI_ERROR_TOKENS    accounts whose exec ends in an error and turn.failed event immediately
 #   FAKE_TRANSIENT_ERROR    when 1, exec prints a reconnecting error before completing a successful turn
+#   FAKE_DAEMON             when 1, 'app-server daemon' acts as if a background server is running
+#   FAKE_DAEMON_LOG         file where 'app-server daemon restart' appends "restart|account"
 set -u
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -71,6 +73,12 @@ matches_token_list() {
   done
   return 1
 }
+
+if [ "${1:-}" = app-server ] && [ "${2:-}" = daemon ]; then
+  [ "${FAKE_DAEMON:-0}" = 1 ] || exit 1
+  if [ "${3:-}" = restart ] && [ -n "${FAKE_DAEMON_LOG:-}" ]; then echo "restart|$acct" >>"$FAKE_DAEMON_LOG"; fi
+  exit 0
+fi
 
 if [[ "$acct" =~ ([0-9]) ]]; then
   N="${BASH_REMATCH[1]}"

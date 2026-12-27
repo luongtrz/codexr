@@ -188,7 +188,7 @@ eq "rotate: exit 0" "0" "$rc"
 eq "rotate: acc1 cooldown from probe = 5h reset" "$((1000000 + 18000))" "$(cd_of acc1)"
 eq "rotate: switches to acc2" "acc2" "$("$CODEXR" active)"
 eq "rotate: token = acc2" "at-acc2" "$(jq -r .tokens.access_token "$CODEX_HOME/auth.json")"
-has "rotate: tells you to reopen with codexr -c" "codexr -c" "$out"
+has "rotate: tells you how to reopen the session" "codexr run resume --last" "$out"
 hasnt "rotate: does not print token" "at-" "$out"
 hasnt "rotate: does not print token (jwt)" "eyJ" "$out"
 unset FAKE_ZERO_TOKENS
@@ -618,6 +618,76 @@ has "overview mentions plain codexr" "start codex with the selected account" "$(
 out="$(CODEXR_BIN=/nonexistent/codex "$CODEXR" 2>&1)"; rc=$?
 eq "plain codexr without codex -> error" "1" "$rc"
 has "plain codexr without codex -> message" "codex not found" "$out"
+
+echo "== background server"
+restarts() { cat "$T/daemon.log" 2>/dev/null | tr '\n' ' ' | xargs; }
+setup
+export FAKE_DAEMON=1 FAKE_DAEMON_LOG="$T/daemon.log"
+"$CODEXR" use acc2 >/dev/null 2>&1
+eq "use: restarts the running server, after the new login is in place" "restart|acc2" "$(restarts)"
+: >"$T/daemon.log"
+"$CODEXR" use acc2 >/dev/null 2>&1
+eq "use: the account already selected also restarts it (the server may hold an older login)" "restart|acc2" "$(restarts)"
+: >"$T/daemon.log"
+"$CODEXR" del acc3 >/dev/null 2>&1
+eq "del of another account leaves the server alone" "" "$(restarts)"
+"$CODEXR" forget >/dev/null 2>&1
+eq "forget restarts the server" "restart|no-login" "$(restarts)"
+: >"$T/daemon.log"
+"$CODEXR" use acc1 >/dev/null 2>&1; : >"$T/daemon.log"
+"$CODEXR" del acc1 >/dev/null 2>&1
+eq "del of the account in use restarts the server" "restart|no-login" "$(restarts)"
+
+setup
+export FAKE_DAEMON=1 FAKE_DAEMON_LOG="$T/daemon.log"
+CODEXR_DAEMON_RESTART=0 "$CODEXR" use acc2 >/dev/null 2>&1
+eq "CODEXR_DAEMON_RESTART=0: no restart" "" "$(restarts)"
+out="$(CODEX_THREAD_ID=t1 "$CODEXR" use acc3 2>&1)"; rc=$?
+eq "inside a codex session: still switches" "0 acc3" "$rc $("$CODEXR" active)"
+eq "inside a codex session: no restart" "" "$(restarts)"
+has "inside a codex session: says how to restart" "codex app-server daemon restart" "$out"
+FAKE_DAEMON=0 "$CODEXR" use acc1 >/dev/null 2>&1
+eq "no server running: nothing is restarted" "" "$(restarts)"
+unset FAKE_DAEMON FAKE_DAEMON_LOG
+
+echo "== shared sessions"
+# a session file as codex writes it: the mark is in the first line; the second line only quotes it
+mksession() {
+  mkdir -p "$(dirname "$1")"
+  printf '%s\n' '{"type":"session_meta","payload":{"id":"s","creator_account_id":"a","account_scoped":true,"cwd":"/x y"}}' \
+    '{"type":"event_msg","payload":{"account_scoped":true}}' >"$1"
+  touch -d '2020-01-02 03:04:05' "$1"
+}
+first() { head -n1 "$1"; }
+setup
+f="$CODEX_HOME/sessions/2026/01/01/rollout-one two.jsonl"
+g="$CODEX_HOME/archived_sessions/rollout-old.jsonl"
+mksession "$f"; mksession "$g"
+before="$(stat -c '%s %Y' "$f")"; rest="$(tail -n +2 "$f")"
+out="$("$CODEXR" use acc2 2>&1)"
+has "use: reports the shared sessions" "2 session(s) are now visible to every account" "$out"
+eq "use: the session is no longer scoped" "null true" "$(first "$f" | jq -r '"\(.payload.account_scoped) \(.payload.account_shared)"')"
+eq "use: archived sessions too" "null" "$(first "$g" | jq -r .payload.account_scoped)"
+eq "size and mtime of the file are kept" "$before" "$(stat -c '%s %Y' "$f")"
+eq "later lines are not touched" "$rest" "$(tail -n +2 "$f")"
+out="$("$CODEXR" use acc1 2>&1)"
+hasnt "nothing left to share: says nothing" "visible" "$out"
+
+setup
+f="$CODEX_HOME/sessions/2026/01/01/rollout-a.jsonl"
+mksession "$f"
+CODEXR_SHARE_SESSIONS=0 "$CODEXR" use acc2 >/dev/null 2>&1
+CODEXR_SHARE_SESSIONS=0 "$CODEXR" run >/dev/null 2>&1
+eq "CODEXR_SHARE_SESSIONS=0: use and run leave sessions alone" "true" "$(first "$f" | jq -r .payload.account_scoped)"
+CODEXR_SHARE_SESSIONS=0 "$CODEXR" share >/dev/null 2>&1
+eq "'codexr share' shares even then" "true" "$(first "$f" | jq -r .payload.account_shared)"
+mksession "$f"
+"$CODEXR" run >/dev/null 2>&1
+eq "run shares the sessions" "true" "$(first "$f" | jq -r .payload.account_shared)"
+has "'codexr share' with nothing left says so" "already visible to every account" "$("$CODEXR" share 2>&1)"
+"$CODEXR" share extra >/dev/null 2>&1
+eq "'codexr share <arg>' -> exit 2" "2" "$?"
+has "help share explains the command" "Usage: codexr share" "$("$CODEXR" help share)"
 
 echo "== swapui"
 setup
