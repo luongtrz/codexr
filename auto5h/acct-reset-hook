@@ -1,0 +1,1425 @@
+#!/usr/bin/env python3
+"""Event-driven reset hook for agyr and codexr 5-hour quota windows.
+
+Reads reset timestamps directly from agyr/codexr state.json files, schedules a
+one-shot systemd user timer ~90s after the next reset batch (no 60s polling),
+and re-schedules automatically via a systemd .path unit whenever state.json
+changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+GRACE_SECONDS = int(os.environ.get("ACCT_HOOK_GRACE", "90"))
+BATCH_CLUSTER_SECONDS = int(os.environ.get("ACCT_HOOK_BATCH_CLUSTER", "300"))
+SOON_THRESHOLD_SECONDS = 300
+ROLLING_TOLERANCE_SECONDS = 300
+RECENT_TEST_GUARD_SECONDS = 600
+FIVE_HOURS_SECONDS = 18000
+FAIL_BACKOFF_BASE = 900       # 15m -> 30m -> 60m -> 2h -> 4h
+NO_MOVE_BACKOFF_BASE = 1800   # 30m -> 60m -> 2h -> 4h
+MAX_BACKOFF_SECONDS = 14400   # 4h
+PAST_SCHEDULE_DELAY = 15
+SCHEDULE_DIFF_THRESHOLD = 5
+REFRESH_TIMEOUT_SECONDS = int(os.environ.get("ACCT_HOOK_REFRESH_TIMEOUT", "60"))
+TEST_TIMEOUT_SECONDS = int(os.environ.get("ACCT_HOOK_TEST_TIMEOUT", "180"))
+SYSTEMCTL_TIMEOUT_SECONDS = 15
+REARM_RETRY_SECONDS = 120
+MAX_CAPTURE_BYTES = 1024 * 1024
+MAX_ABS_EPOCH = 32503680000   # year 3000-01-01 UTC
+LOG_MAX_BYTES = 2 * 1024 * 1024
+NOTIFY_MODE = os.environ.get("ACCT_HOOK_NOTIFY", "always")  # always | on-error | never
+VALID_SLOT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("ACCT_HOOK_CONFIG_DIR", str(HOME / ".config/acct-reset-hook")))
+PATHS_FILE = CONFIG_DIR / "paths.json"
+INSTALL_BIN = Path(os.environ.get("ACCT_HOOK_INSTALL_BIN", str(HOME / ".local/bin/acct-reset-hook")))
+
+STATE_DIR = Path(os.environ.get("ACCT_HOOK_STATE_DIR", str(HOME / ".local/state/acct-reset-hook")))
+HOOK_STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "hook.lock"
+LOG_FILE = STATE_DIR / "hook.log"
+
+UNIT_DIR = Path(os.environ.get("ACCT_HOOK_UNIT_DIR", str(HOME / ".config/systemd/user")))
+RUN_SERVICE_NAME = "acct-reset-hook.service"
+TIMER_NAME = "acct-reset-hook.timer"
+WATCH_PATH_NAME = "acct-reset-hook-watch.path"
+WATCH_SERVICE_NAME = "acct-reset-hook-watch.service"
+STARTUP_SERVICE_NAME = "acct-reset-hook-startup.service"
+REARM_RETRY_SERVICE_NAME = "acct-reset-hook-retry.service"
+TIMER_DROPIN_DIR = UNIT_DIR / f"{TIMER_NAME}.d"
+TIMER_DROPIN_FILE = TIMER_DROPIN_DIR / "next.conf"
+
+SYSTEMCTL_ENV_OVERRIDE = "ACCT_HOOK_SYSTEMCTL" in os.environ
+SYSTEMCTL_BIN = os.environ.get("ACCT_HOOK_SYSTEMCTL", "systemctl")
+SYSTEMD_RUN_BIN = os.environ.get("ACCT_HOOK_SYSTEMD_RUN", "systemd-run")
+
+
+def as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def as_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val if abs(val) <= MAX_ABS_EPOCH else default
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return default
+        try:
+            iv = int(val)
+        except (ValueError, OverflowError):
+            return default
+        return iv if abs(iv) <= MAX_ABS_EPOCH else default
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"-?\d+", s):
+            try:
+                iv = int(s)
+            except (ValueError, OverflowError):
+                return default
+            return iv if abs(iv) <= MAX_ABS_EPOCH else default
+    return default
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_paths_config() -> dict[str, str]:
+    raw = load_json(PATHS_FILE)
+    out: dict[str, str] = {}
+    for key in ("agy_home", "codex_home", "agyr_bin", "codexr_bin"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    return out
+
+
+_SAVED_PATHS = load_paths_config()
+AGY_HOME = Path(os.environ.get("AGY_HOME") or _SAVED_PATHS.get("agy_home") or str(HOME / ".gemini/antigravity-cli")).expanduser().resolve()
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or _SAVED_PATHS.get("codex_home") or str(HOME / ".codex")).expanduser().resolve()
+AGYR_BIN = os.environ.get("ACCT_HOOK_AGYR_BIN") or _SAVED_PATHS.get("agyr_bin") or str(HOME / ".local/bin/agyr")
+CODEXR_BIN = os.environ.get("ACCT_HOOK_CODEXR_BIN") or _SAVED_PATHS.get("codexr_bin") or str(HOME / ".local/bin/codexr")
+
+TOOLS = {
+    "agyr": {
+        "bin": AGYR_BIN,
+        "accts_dir": AGY_HOME / "accounts",
+        "state_file": AGY_HOME / "accounts/state.json",
+        "slot_suffix": ".token",
+        "slot_exclude": set(),
+        "pct_key": "g5",
+        "reset_key": "g5r",
+        "week_pct_key": "gw",
+        "week_reset_key": "gwr",
+        "color_env": "AGYR_COLOR",
+    },
+    "codexr": {
+        "bin": CODEXR_BIN,
+        "accts_dir": CODEX_HOME / "accounts",
+        "state_file": CODEX_HOME / "accounts/state.json",
+        "slot_suffix": ".json",
+        "slot_exclude": {"state"},
+        "pct_key": "p5",
+        "reset_key": "r5",
+        "week_pct_key": "pw",
+        "week_reset_key": "rw",
+        "color_env": "CODEXR_COLOR",
+    },
+}
+
+
+def now_epoch() -> int:
+    override = os.environ.get("ACCT_HOOK_NOW")
+    if override and re.fullmatch(r"\d+", override):
+        return int(override)
+    return int(time.time())
+
+
+def clamp_epoch(epoch: int) -> int:
+    if epoch < 0:
+        return 0
+    return min(epoch, MAX_ABS_EPOCH)
+
+
+def fmt_utc(epoch: int) -> str:
+    ep = clamp_epoch(epoch)
+    return dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def fmt_local(epoch: int) -> str:
+    ep = clamp_epoch(epoch)
+    tz = dt.timezone(dt.timedelta(hours=7))
+    return dt.datetime.fromtimestamp(ep, tz=tz).strftime("%d/%m/%Y %H:%M:%S +07")
+
+
+def fmt_dur(secs: int) -> str:
+    neg = secs < 0
+    s = abs(secs)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h >= 24:
+        d, h = divmod(h, 24)
+        out = f"{d}d{h}h{m:02d}m"
+    elif h > 0:
+        out = f"{h}h{m:02d}m"
+    elif m > 0:
+        out = f"{m}m{sec:02d}s"
+    else:
+        out = f"{sec}s"
+    return f"-{out}" if neg else out
+
+
+def ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+
+
+def rotate_log_if_needed() -> None:
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size >= LOG_MAX_BYTES:
+            shutil.copyfile(LOG_FILE, LOG_FILE.with_suffix(".log.1"))
+            LOG_FILE.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def log(msg: str) -> None:
+    try:
+        ensure_state_dir()
+        rotate_log_if_needed()
+    except OSError:
+        pass
+    ts = dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def notify(title: str, body: str, is_error: bool = False) -> None:
+    if NOTIFY_MODE == "never":
+        return
+    if NOTIFY_MODE == "on-error" and not is_error:
+        return
+    if shutil.which("notify-send") is None:
+        return
+    urgency = "normal" if is_error else "low"
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "acct-reset-hook", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def load_hook_state() -> dict[str, Any]:
+    data = load_json(HOOK_STATE_FILE)
+    data["scheduled_epoch"] = as_int(data.get("scheduled_epoch"), 0)
+    accts = as_dict(data.get("accounts"))
+    data["accounts"] = accts
+    for tool in TOOLS:
+        accts[tool] = as_dict(accts.get(tool))
+        for k in list(accts[tool]):
+            if not isinstance(accts[tool][k], dict):
+                accts[tool][k] = {}
+    return data
+
+
+def save_hook_state(state: dict[str, Any]) -> None:
+    ensure_state_dir()
+    atomic_write_text(HOOK_STATE_FILE, json.dumps(state, indent=2, sort_keys=True) + "\n", 0o600)
+
+
+def list_slots(tool: str) -> list[str]:
+    cfg = TOOLS[tool]
+    accts_dir: Path = cfg["accts_dir"]
+    if not accts_dir.is_dir():
+        return []
+    suffix: str = cfg["slot_suffix"]
+    exclude: set[str] = cfg["slot_exclude"]
+    names = []
+    try:
+        entries = list(accts_dir.iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        if not p.is_file() or not p.name.endswith(suffix):
+            continue
+        name = p.name[: -len(suffix)]
+        if name in exclude or not name:
+            continue
+        if not VALID_SLOT_RE.fullmatch(name):
+            log(f"{tool}: ignoring invalid/option-like slot name: {name!r}")
+            continue
+        names.append(name)
+    return sorted(names)
+
+
+def read_slot_quota(tool: str, tool_state: dict[str, Any], name: str) -> dict[str, int]:
+    cfg = TOOLS[tool]
+    quota_map = as_dict(tool_state.get("quota"))
+    cooldown_map = as_dict(tool_state.get("cooldown"))
+    q = as_dict(quota_map.get(name))
+    cd = as_int(cooldown_map.get(name), 0)
+    return {
+        "pct": as_int(q.get(cfg["pct_key"]), -999),
+        "reset": as_int(q.get(cfg["reset_key"]), 0),
+        "week_pct": as_int(q.get(cfg["week_pct_key"]), -999),
+        "week_reset": as_int(q.get(cfg["week_reset_key"]), 0),
+        "measured_at": as_int(q.get("at"), 0),
+        "cooldown": cd,
+    }
+
+
+def is_rolling_100pct(pct: int, reset: int, measured_at: int, now: int) -> bool:
+    if pct != 100 or reset <= 0:
+        return False
+    ref_t = measured_at if measured_at > 0 else now
+    return reset > ref_t and abs((reset - ref_t) - FIVE_HOURS_SECONDS) <= ROLLING_TOLERANCE_SECONDS
+
+
+def evaluate_slot(
+    tool: str,
+    name: str,
+    info: dict[str, int],
+    acct_rec: dict[str, Any],
+    now: int,
+    *,
+    after_refresh: bool = False,
+) -> dict[str, Any]:
+    """Return {'action': 'test'|'wait', 'next_at': epoch, 'reason': str, 'clear_backoff': bool}."""
+    pct = info["pct"]
+    reset = info["reset"]
+    week_pct = info["week_pct"]
+    week_reset = info["week_reset"]
+    measured_at = info["measured_at"]
+    cooldown = info["cooldown"]
+
+    retry_at = as_int(acct_rec.get("retry_at"), 0)
+    last_reset = as_int(acct_rec.get("last_reset"), 0)
+    last_week_reset = as_int(acct_rec.get("last_week_reset"), 0)
+    last_reason = str(acct_rec.get("last_reason") or "")
+    last_tested_at = as_int(acct_rec.get("last_tested_at"), 0)
+    clear_backoff = False
+
+    weekly_exhausted = (pct == -1) or (week_pct == 0)
+    rolling_100 = is_rolling_100pct(pct, reset, measured_at, now)
+
+    # Clear stale retry backoff only when the underlying condition clearly moved on.
+    if retry_at > 0:
+        if weekly_exhausted:
+            if week_reset > max(now + SOON_THRESHOLD_SECONDS, last_week_reset + SOON_THRESHOLD_SECONDS):
+                retry_at = 0
+                clear_backoff = True
+        else:
+            recovered_weekly = last_reason == "weekly_still_exhausted"
+            advanced_5h = (
+                reset > max(now + SOON_THRESHOLD_SECONDS, last_reset + SOON_THRESHOLD_SECONDS)
+                and not rolling_100
+            )
+            real_session_active = (0 <= pct < 100) and (reset > now + SOON_THRESHOLD_SECONDS)
+            if recovered_weekly or advanced_5h or real_session_active:
+                retry_at = 0
+                clear_backoff = True
+
+    if retry_at > now:
+        return {"action": "wait", "next_at": retry_at, "reason": "backoff", "clear_backoff": clear_backoff}
+
+    # Weekly exhaustion past its recorded weekly reset takes precedence only over synthetic 5h cooldowns
+    # (codexr writes measured_at + 18000 when pw==0 and rw<=now); explicit manual cooldowns are respected.
+    synthetic_5h_cooldown = (
+        measured_at > 0 and abs((cooldown - measured_at) - FIVE_HOURS_SECONDS) <= 10
+    )
+    if weekly_exhausted and (cooldown <= now or synthetic_5h_cooldown):
+        if week_reset > now:
+            return {
+                "action": "wait",
+                "next_at": week_reset + GRACE_SECONDS,
+                "reason": "weekly_exhausted",
+                "clear_backoff": clear_backoff,
+            }
+        if not after_refresh and week_reset > 0 and now < week_reset + GRACE_SECONDS:
+            return {
+                "action": "wait",
+                "next_at": week_reset + GRACE_SECONDS,
+                "reason": "grace_wait",
+                "clear_backoff": clear_backoff,
+            }
+        if after_refresh:
+            return {
+                "action": "wait",
+                "next_at": now + NO_MOVE_BACKOFF_BASE,
+                "reason": "weekly_still_exhausted",
+                "clear_backoff": clear_backoff,
+            }
+        return {"action": "test", "next_at": now, "reason": "weekly_reset_due", "clear_backoff": clear_backoff}
+
+    if cooldown > now:
+        return {"action": "wait", "next_at": cooldown + GRACE_SECONDS, "reason": "cooldown", "clear_backoff": clear_backoff}
+
+    if weekly_exhausted:
+        if week_reset > now:
+            return {
+                "action": "wait",
+                "next_at": week_reset + GRACE_SECONDS,
+                "reason": "weekly_exhausted",
+                "clear_backoff": clear_backoff,
+            }
+        return {"action": "wait", "next_at": now + NO_MOVE_BACKOFF_BASE, "reason": "weekly_still_exhausted", "clear_backoff": clear_backoff}
+
+    retry_due = 0 < retry_at <= now
+
+    # Unknown / never-measured reset timestamp: probe/test once (backed off if it stays empty).
+    if reset <= 0:
+        return {"action": "test", "next_at": now, "reason": "no_reset_time", "clear_backoff": clear_backoff}
+
+    if reset <= now:
+        if not after_refresh and now < reset + GRACE_SECONDS:
+            return {"action": "wait", "next_at": reset + GRACE_SECONDS, "reason": "grace_wait", "clear_backoff": clear_backoff}
+        return {"action": "test", "next_at": now, "reason": "past_reset", "clear_backoff": clear_backoff}
+
+    # reset > now
+    if reset <= now + SOON_THRESHOLD_SECONDS:
+        return {"action": "wait", "next_at": reset + GRACE_SECONDS, "reason": "waiting_reset", "clear_backoff": clear_backoff}
+
+    # Re-enter probe/test for an expired retry when the account still looks unused (100%).
+    if retry_due and pct == 100:
+        return {
+            "action": "test",
+            "next_at": now,
+            "reason": "retry_rolling_100pct" if after_refresh else "retry_due",
+            "clear_backoff": clear_backoff,
+        }
+
+    # Right after a 0-token refresh, an idle account may display a freshly rolled
+    # now+5h clock at 100%; sending one "Hi" pins it if we have not just tested it.
+    if after_refresh and rolling_100 and (now - last_tested_at) > RECENT_TEST_GUARD_SECONDS:
+        return {"action": "test", "next_at": now, "reason": "rolling_100pct", "clear_backoff": clear_backoff}
+
+    return {"action": "wait", "next_at": reset + GRACE_SECONDS, "reason": "active_window", "clear_backoff": clear_backoff}
+
+
+def child_env(tool: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env[TOOLS[tool]["color_env"]] = "never"
+    env["AGY_HOME"] = str(AGY_HOME)
+    env["CODEX_HOME"] = str(CODEX_HOME)
+    path_parts = [str(HOME / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    existing = env.get("PATH", "")
+    if existing:
+        path_parts.append(existing)
+    env["PATH"] = ":".join(dict.fromkeys(p for p in path_parts if p))
+    data_tmp = HOME / "data/tmp"
+    if not env.get("TMPDIR") and data_tmp.is_dir():
+        env["TMPDIR"] = str(data_tmp)
+    # Never let inherited layout/wide flags trigger Claude calls or truncate table rows.
+    for key in (
+        "AGYR_WIDE",
+        "AGYR_RESPONSIVE",
+        "CODEXR_RESPONSIVE",
+        "AGYR_COLUMNS",
+        "CODEXR_COLUMNS",
+        "COLUMNS",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def systemctl_user(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            [SYSTEMCTL_BIN, "--user", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=SYSTEMCTL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([SYSTEMCTL_BIN, "--user", *args], 124, f"systemctl timed out after {SYSTEMCTL_TIMEOUT_SECONDS}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess([SYSTEMCTL_BIN, "--user", *args], 127, f"systemctl failed to launch: {exc}")
+
+
+def use_systemd_scope() -> bool:
+    flag = os.environ.get("ACCT_HOOK_USE_SCOPE", "auto")
+    if flag == "0":
+        return False
+    if flag == "1":
+        return shutil.which(SYSTEMD_RUN_BIN) is not None
+    return (not SYSTEMCTL_ENV_OVERRIDE) and (shutil.which(SYSTEMD_RUN_BIN) is not None)
+
+
+def run_subprocess_group(cmd: list[str], env: dict[str, str], timeout: int) -> tuple[int, str]:
+    """Run cmd with file-backed output and scope/process-group timeout cleanup.
+
+    Writing stdout/stderr to a temp file avoids pipe-EOF deadlocks if a descendant
+    started in its own session (e.g. setsid) outlives the wrapper briefly.
+    """
+    scope_unit = ""
+    launch_cmd = list(cmd)
+    if use_systemd_scope():
+        scope_unit = f"acct-reset-hook-cmd-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        launch_cmd = [
+            SYSTEMD_RUN_BIN,
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            f"--unit={scope_unit}",
+            "--",
+            *cmd,
+        ]
+
+    fd, out_path = tempfile.mkstemp(prefix=".acct-hook-out.")
+    out_file = os.fdopen(fd, "w+", encoding="utf-8", errors="replace")
+    try:
+        try:
+            proc = subprocess.Popen(
+                launch_cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return 127, f"{cmd[0]} failed to launch: {exc}"
+
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if scope_unit:
+                systemctl_user("stop", f"{scope_unit}.scope")
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            rc = 124
+
+        out_file.flush()
+        out_file.seek(0)
+        out = out_file.read(MAX_CAPTURE_BYTES)
+        if timed_out:
+            suffix = f"{cmd[0]} timed out after {timeout}s"
+            out = (out + "\n" + suffix).strip()
+        return rc, out
+    finally:
+        out_file.close()
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+def run_tool_list(tool: str) -> tuple[int, str]:
+    return run_subprocess_group([TOOLS[tool]["bin"], "list"], child_env(tool), REFRESH_TIMEOUT_SECONDS)
+
+
+def run_tool_test(tool: str, names: list[str]) -> tuple[int, str]:
+    # Never pass -w to agyr: -w adds a Claude request in addition to Gemini.
+    safe_names = [n for n in names if VALID_SLOT_RE.fullmatch(n)]
+    if len(safe_names) != len(names):
+        return 2, f"{tool} test refused option-like slot name(s)"
+    return run_subprocess_group([TOOLS[tool]["bin"], "test", *safe_names], child_env(tool), TEST_TIMEOUT_SECONDS)
+
+
+def parse_test_outcomes(output: str, names: list[str], rc: int) -> dict[str, str]:
+    """Return {name: 'ok' | 'fail'} for each account in names."""
+    if rc == 0:
+        return {n: "ok" for n in names}
+    outcomes: dict[str, str] = {}
+    name_set = set(names)
+    for line in output.splitlines():
+        if not line.startswith("│"):
+            continue
+        cols = line.split("│")
+        if len(cols) < 3:
+            continue
+        acct = cols[1].strip().lstrip("*! ").strip()
+        if acct not in name_set:
+            continue
+        hi_cell = cols[2].strip().lower()
+        if hi_cell.startswith("ok in "):
+            outcomes[acct] = "ok"
+        elif hi_cell.startswith("failed"):
+            outcomes[acct] = "fail"
+    for n in names:
+        outcomes.setdefault(n, "fail")
+    return outcomes
+
+
+def set_backoff(
+    acct_rec: dict[str, Any],
+    now: int,
+    base: int,
+    last_reset: int,
+    reason: str,
+    *,
+    last_week_reset: int | None = None,
+) -> int:
+    fails = as_int(acct_rec.get("fails"), 0) + 1
+    delay = min(base * (2 ** min(fails - 1, 6)), MAX_BACKOFF_SECONDS)
+    acct_rec["fails"] = fails
+    acct_rec["retry_at"] = now + delay
+    acct_rec["last_reset"] = last_reset
+    if last_week_reset is not None:
+        acct_rec["last_week_reset"] = last_week_reset
+    acct_rec["last_reason"] = reason
+    return delay
+
+
+def compute_next_epoch(hook_state: dict[str, Any], now: int) -> tuple[int | None, list[dict[str, Any]]]:
+    candidates: list[int] = []
+    details: list[dict[str, Any]] = []
+    accts_root = as_dict(hook_state.get("accounts"))
+    for tool in ("agyr", "codexr"):
+        tool_state = load_json(TOOLS[tool]["state_file"])
+        tool_accts = as_dict(accts_root.get(tool))
+        slots = list_slots(tool)
+        locked = as_dict(tool_state.get("locked"))
+        for name in slots:
+            info = read_slot_quota(tool, tool_state, name)
+            acct_rec = as_dict(tool_accts.get(name))
+            ev = evaluate_slot(tool, name, info, acct_rec, now, after_refresh=False)
+            target = ev["next_at"] if ev["action"] == "wait" else now
+            candidates.append(target)
+            details.append({
+                "tool": tool,
+                "name": name,
+                "locked": bool(locked.get(name)),
+                "action": ev["action"],
+                "reason": ev["reason"],
+                "target": target,
+                "pct": info["pct"],
+                "reset": info["reset"],
+                "week_pct": info["week_pct"],
+                "week_reset": info["week_reset"],
+                "cooldown": info["cooldown"],
+                "fails": 0 if ev["clear_backoff"] else as_int(acct_rec.get("fails"), 0),
+                "retry_at": 0 if ev["clear_backoff"] else as_int(acct_rec.get("retry_at"), 0),
+            })
+    if not candidates:
+        return None, details
+    # Apply the 15s floor uniformly to overdue and near-future candidates before clustering.
+    effective = [max(t, now + PAST_SCHEDULE_DELAY) for t in candidates]
+    earliest = min(effective)
+    cluster = [t for t in effective if earliest <= t <= earliest + BATCH_CLUSTER_SECONDS]
+    return max(cluster), details
+
+
+def read_dropin_epoch() -> int | None:
+    if not TIMER_DROPIN_FILE.is_file():
+        return None
+    try:
+        text = TIMER_DROPIN_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r"^OnCalendar=(.+ UTC)\s*$", text, re.MULTILINE)
+    if not m:
+        return None
+    try:
+        parsed = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=dt.timezone.utc)
+        return int(parsed.timestamp())
+    except ValueError:
+        return None
+
+
+def query_live_timer() -> tuple[str, str, int | None]:
+    """Return (active_state, unit_file_state, next_elapse_epoch_utc_or_None) from systemd."""
+    proc = systemctl_user(
+        "show",
+        TIMER_NAME,
+        "-p",
+        "ActiveState",
+        "-p",
+        "UnitFileState",
+        "-p",
+        "NextElapseUSecRealtime",
+        "--timestamp=utc",
+    )
+    if proc.returncode != 0:
+        return "unknown", "unknown", None
+    active = "unknown"
+    unit_file_state = "unknown"
+    elapse: int | None = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("ActiveState="):
+            active = line.split("=", 1)[1].strip()
+        elif line.startswith("UnitFileState="):
+            unit_file_state = line.split("=", 1)[1].strip()
+        elif line.startswith("NextElapseUSecRealtime="):
+            val = line.split("=", 1)[1].strip()
+            m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC)", val)
+            if m:
+                try:
+                    parsed = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=dt.timezone.utc)
+                    elapse = int(parsed.timestamp())
+                except ValueError:
+                    pass
+    return active, unit_file_state, elapse
+
+
+def schedule_rearm_retry() -> None:
+    """Start the dedicated retry service (Restart=on-failure, RestartSec=120s) when arming fails."""
+    if SYSTEMCTL_ENV_OVERRIDE:
+        return
+    r = systemctl_user("start", "--no-block", REARM_RETRY_SERVICE_NAME)
+    if r.returncode != 0:
+        log(f"FAILED starting {REARM_RETRY_SERVICE_NAME} (rc={r.returncode}): {(r.stdout or '').strip()[:160]}")
+
+
+def apply_timer_schedule(target_epoch: int | None, hook_state: dict[str, Any], *, force: bool = False) -> bool:
+    """Write timer drop-in and reload/enable/restart timer; return True if verified."""
+    current_dropin = read_dropin_epoch()
+    live_active, live_ufs, live_elapse = query_live_timer()
+
+    if target_epoch is None:
+        cleared_live = (
+            live_active in ("inactive", "dead", "failed")
+            and live_ufs in ("disabled", "static", "indirect", "not-found", "")
+        )
+        if not force and not TIMER_DROPIN_FILE.exists() and cleared_live:
+            if as_int(hook_state.get("scheduled_epoch"), 0) != 0:
+                hook_state["scheduled_epoch"] = 0
+                try:
+                    save_hook_state(hook_state)
+                except OSError:
+                    pass
+            return True
+
+        unlink_ok = True
+        if TIMER_DROPIN_FILE.exists():
+            try:
+                TIMER_DROPIN_FILE.unlink()
+            except OSError as exc:
+                unlink_ok = False
+                log(f"failed removing {TIMER_DROPIN_FILE}: {exc}")
+
+        r1 = systemctl_user("stop", TIMER_NAME)
+        r2 = systemctl_user("disable", TIMER_NAME)
+        r3 = systemctl_user("daemon-reload")
+        active_after, ufs_after, _ = query_live_timer()
+        ok = (
+            unlink_ok
+            and r1.returncode == 0
+            and r2.returncode == 0
+            and r3.returncode == 0
+            and active_after in ("inactive", "dead", "failed")
+            and ufs_after in ("disabled", "static", "indirect", "not-found", "")
+        )
+        hook_state["scheduled_epoch"] = 0
+        try:
+            save_hook_state(hook_state)
+        except OSError:
+            pass
+        if ok:
+            log("no accounts found; cleared timer drop-in and stopped/disabled timer")
+        else:
+            log(
+                f"FAILED clearing timer (unlink={unlink_ok}, rc=({r1.returncode},{r2.returncode},{r3.returncode}), "
+                f"live=({active_after},{ufs_after}))"
+            )
+            schedule_rearm_retry()
+        return ok
+
+    live_matches = (
+        live_active == "active"
+        and live_ufs == "enabled"
+        and live_elapse is not None
+        and abs(target_epoch - live_elapse) <= SCHEDULE_DIFF_THRESHOLD
+    )
+    dropin_matches = current_dropin is not None and abs(target_epoch - current_dropin) <= SCHEDULE_DIFF_THRESHOLD
+    if not force and dropin_matches and live_matches:
+        if as_int(hook_state.get("scheduled_epoch"), 0) != target_epoch:
+            hook_state["scheduled_epoch"] = target_epoch
+            try:
+                save_hook_state(hook_state)
+            except OSError:
+                pass
+        return True
+
+    # Ensure target is never expired or too close to elapse during reload/restart.
+    for attempt in range(2):
+        now = now_epoch()
+        if target_epoch <= now + 2:
+            target_epoch = now + PAST_SCHEDULE_DELAY
+
+        TIMER_DROPIN_DIR.mkdir(parents=True, exist_ok=True)
+        cal = fmt_utc(target_epoch)
+        content = f"[Timer]\nOnCalendar=\nOnCalendar={cal}\n"
+        try:
+            atomic_write_text(TIMER_DROPIN_FILE, content, 0o644)
+        except OSError as exc:
+            log(f"FAILED writing {TIMER_DROPIN_FILE}: {exc}")
+            schedule_rearm_retry()
+            return False
+
+        r1 = systemctl_user("daemon-reload")
+        r2 = systemctl_user("enable", TIMER_NAME)
+        r3 = systemctl_user("restart", TIMER_NAME)
+
+        # If target expired while reloading, bump once and retry.
+        if attempt == 0 and target_epoch <= now_epoch() + 2:
+            continue
+
+        live_active_after, live_ufs_after, live_elapse_after = query_live_timer()
+        verified = (
+            r1.returncode == 0
+            and r2.returncode == 0
+            and r3.returncode == 0
+            and live_active_after == "active"
+            and live_ufs_after == "enabled"
+            and live_elapse_after is not None
+            and abs(target_epoch - live_elapse_after) <= SCHEDULE_DIFF_THRESHOLD
+        )
+        now = now_epoch()
+        if verified:
+            hook_state["scheduled_epoch"] = target_epoch
+            try:
+                save_hook_state(hook_state)
+            except OSError:
+                pass
+            log(f"scheduled next run at {fmt_local(target_epoch)} ({fmt_dur(target_epoch - now)} from now)")
+            return True
+
+        hook_state["scheduled_epoch"] = 0
+        try:
+            save_hook_state(hook_state)
+        except OSError:
+            pass
+        log(
+            f"FAILED scheduling {fmt_local(target_epoch)} ({cal}): "
+            f"rc=({r1.returncode},{r2.returncode},{r3.returncode}) "
+            f"live=({live_active_after},{live_ufs_after},{live_elapse_after})"
+        )
+        notify("acct-reset-hook (lỗi timer)", f"Không đặt được lịch {fmt_local(target_epoch)}", is_error=True)
+        schedule_rearm_retry()
+        return False
+
+    return False
+
+
+def acquire_lock(blocking: bool) -> Any | None:
+    ensure_state_dir()
+    fh = LOCK_FILE.open("a+", encoding="utf-8")
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fh.fileno(), flags)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    # Block on hook.lock by default so watcher events during `run` are never dropped.
+    fh = acquire_lock(blocking=not args.no_wait)
+    if fh is None:
+        return 0
+    try:
+        if args.debounce > 0:
+            time.sleep(args.debounce)
+        now = now_epoch()
+        hook_state = load_hook_state()
+        target, _ = compute_next_epoch(hook_state, now)
+        if args.dry_run:
+            if target is None:
+                print("would clear timer (no accounts)")
+            else:
+                print(f"would schedule {fmt_local(target)} ({fmt_utc(target)}, {fmt_dur(target - now)})")
+            return 0
+        ok = apply_timer_schedule(target, hook_state, force=args.force)
+        return 0 if ok else 1
+    finally:
+        fh.close()
+
+
+def process_tool(tool: str, hook_state: dict[str, Any], dry_run: bool) -> tuple[list[str], list[str], list[str]]:
+    """Return (tested_ok, tested_fail, skipped_after_refresh)."""
+    now = now_epoch()
+    tool_state = load_json(TOOLS[tool]["state_file"])
+    slots = list_slots(tool)
+    if not slots:
+        return [], [], []
+
+    acct_map = hook_state["accounts"].setdefault(tool, {})
+    due_initial: list[str] = []
+    for name in slots:
+        info = read_slot_quota(tool, tool_state, name)
+        rec = as_dict(acct_map.get(name))
+        acct_map[name] = rec
+        ev = evaluate_slot(tool, name, info, rec, now, after_refresh=False)
+        if ev["clear_backoff"]:
+            rec.pop("retry_at", None)
+            rec["fails"] = 0
+        if ev["action"] == "test":
+            due_initial.append(name)
+
+    if not due_initial:
+        return [], [], []
+
+    if dry_run:
+        log(f"[dry-run] {tool}: would refresh list and inspect due slots: {', '.join(due_initial)}")
+        return [], [], []
+
+    # 0-token refresh first so we do not spend a "Hi" if an account's window already moved.
+    refresh_start = now_epoch()
+    lrc, lout = run_tool_list(tool)
+    refresh_end = now_epoch()
+    now = refresh_end
+    tool_state = load_json(TOOLS[tool]["state_file"])
+
+    to_test: list[str] = []
+    skipped: list[str] = []
+    failed_list: list[str] = []
+
+    for name in due_initial:
+        info = read_slot_quota(tool, tool_state, name)
+        rec = as_dict(acct_map.get(name))
+        acct_map[name] = rec
+        if lrc != 0 and info["measured_at"] < refresh_start:
+            delay = set_backoff(rec, now, FAIL_BACKOFF_BASE, info["reset"], "list_failed")
+            failed_list.append(name)
+            log(f"{tool}/{name}: list failed (rc={lrc}), retry in {fmt_dur(delay)}")
+            continue
+        ev = evaluate_slot(tool, name, info, rec, now, after_refresh=True)
+        if ev["clear_backoff"]:
+            rec.pop("retry_at", None)
+            rec["fails"] = 0
+        if ev["action"] == "test":
+            to_test.append(name)
+        elif ev["reason"] == "weekly_still_exhausted":
+            delay = set_backoff(
+                rec,
+                now,
+                NO_MOVE_BACKOFF_BASE,
+                info["reset"],
+                "weekly_still_exhausted",
+                last_week_reset=info["week_reset"],
+            )
+            skipped.append(f"{name}(weekly_still_exhausted,retry={fmt_dur(delay)})")
+            log(f"{tool}/{name}: weekly still exhausted after refresh; retry in {fmt_dur(delay)}")
+        else:
+            skipped.append(f"{name}({ev['reason']})")
+
+    if lrc != 0 and not to_test and failed_list:
+        first_line = next((ln.strip() for ln in lout.splitlines() if ln.strip()), "")
+        log(f"{tool}: list returned rc={lrc}: {first_line[:160]}")
+
+    if skipped:
+        log(f"{tool}: skipped after refresh: {', '.join(skipped)}")
+
+    if not to_test:
+        return [], failed_list, skipped
+
+    # Ensure test_start is strictly after the pre-test list timestamp when using the real clock,
+    # so an unchanged list snapshot in the same second can never satisfy measured_at >= test_start.
+    if "ACCT_HOOK_NOW" not in os.environ and now_epoch() <= refresh_end:
+        time.sleep(1.05)
+
+    log(f"{tool}: running `{tool} test {' '.join(to_test)}`")
+    test_start = now_epoch()
+    trc, tout = run_tool_test(tool, to_test)
+    after_now = now_epoch()
+    outcomes = parse_test_outcomes(tout, to_test, trc)
+    tool_state_after = load_json(TOOLS[tool]["state_file"])
+
+    tested_ok: list[str] = []
+    tested_fail: list[str] = list(failed_list)
+
+    for name in to_test:
+        info = read_slot_quota(tool, tool_state_after, name)
+        rec = as_dict(acct_map.get(name))
+        acct_map[name] = rec
+        rec["last_tested_at"] = after_now
+        if outcomes.get(name) == "ok":
+            if info["measured_at"] < test_start:
+                delay = set_backoff(rec, after_now, FAIL_BACKOFF_BASE, info["reset"], "post_test_quota_stale")
+                tested_fail.append(name)
+                log(f"{tool}/{name}: test reported ok, but quota snapshot was not updated; retry in {fmt_dur(delay)}")
+            elif info["reset"] > after_now + SOON_THRESHOLD_SECONDS:
+                rec.pop("retry_at", None)
+                rec["fails"] = 0
+                rec["last_success_at"] = after_now
+                rec["last_reset"] = info["reset"]
+                rec["last_reason"] = "ok"
+                tested_ok.append(name)
+                log(f"{tool}/{name}: ok -> next reset {fmt_local(info['reset'])}")
+            else:
+                delay = set_backoff(rec, after_now, NO_MOVE_BACKOFF_BASE, info["reset"], "reset_did_not_move")
+                tested_fail.append(name)
+                log(f"{tool}/{name}: test ok, but reset did not advance (reset={info['reset']}); retry in {fmt_dur(delay)}")
+        else:
+            delay = set_backoff(rec, after_now, FAIL_BACKOFF_BASE, info["reset"], "test_failed")
+            tested_fail.append(name)
+            log(f"{tool}/{name}: test failed (rc={trc}); retry in {fmt_dur(delay)}")
+
+    if trc != 0:
+        for ln in tout.splitlines():
+            s = ln.strip()
+            if s:
+                log(f"{tool} output: {s}")
+
+    return tested_ok, tested_fail, skipped
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    fh = acquire_lock(blocking=True)
+    if fh is None:
+        return 0
+    sched_ok = True
+    hook_state: dict[str, Any] = {"scheduled_epoch": 0, "accounts": {t: {} for t in TOOLS}}
+    summary_parts: list[str] = []
+    any_error = False
+    try:
+        try:
+            hook_state = load_hook_state()
+            for tool in ("agyr", "codexr"):
+                if args.tool and args.tool != tool:
+                    continue
+                try:
+                    ok, fail, _ = process_tool(tool, hook_state, dry_run=args.dry_run)
+                    if ok:
+                        summary_parts.append(f"{tool}: ok {len(ok)} ({', '.join(ok)})")
+                    if fail:
+                        any_error = True
+                        summary_parts.append(f"{tool}: fail {len(fail)} ({', '.join(fail)})")
+                except Exception as exc:
+                    any_error = True
+                    summary_parts.append(f"{tool}: error ({exc})")
+                    log(f"{tool}: unexpected error: {exc!r}")
+                if not args.dry_run:
+                    try:
+                        save_hook_state(hook_state)
+                    except OSError as exc:
+                        log(f"failed saving hook state after {tool}: {exc}")
+        finally:
+            if not args.dry_run:
+                try:
+                    for tool in ("agyr", "codexr"):
+                        alive = set(list_slots(tool))
+                        acct_map = as_dict(hook_state["accounts"].get(tool))
+                        hook_state["accounts"][tool] = acct_map
+                        for stale in [n for n in list(acct_map) if n not in alive]:
+                            del acct_map[stale]
+                    save_hook_state(hook_state)
+                except Exception as exc:
+                    log(f"cleanup/save error before rearm: {exc!r}")
+                try:
+                    now = now_epoch()
+                    target, _ = compute_next_epoch(hook_state, now)
+                    sched_ok = apply_timer_schedule(target, hook_state, force=False)
+                except Exception as exc:
+                    sched_ok = False
+                    log(f"FAILED rearming timer: {exc!r}")
+                    schedule_rearm_retry()
+
+        if not args.dry_run and summary_parts:
+            notify(
+                "acct-reset-hook" + (" (có lỗi)" if any_error else ""),
+                "\n".join(summary_parts),
+                is_error=any_error,
+            )
+        elif args.dry_run:
+            now = now_epoch()
+            target, _ = compute_next_epoch(hook_state, now)
+            if target is not None:
+                log(f"[dry-run] next scheduled wakeup would be {fmt_local(target)} ({fmt_dur(target - now)})")
+        return 0 if sched_ok else 1
+    finally:
+        fh.close()
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    now = now_epoch()
+    hook_state = load_hook_state()
+    target, details = compute_next_epoch(hook_state, now)
+    dropin = read_dropin_epoch()
+    live_active, live_ufs, live_elapse = query_live_timer()
+
+    print(f"Now:       {fmt_local(now)}")
+    if dropin is not None:
+        print(f"Timer:     {fmt_local(dropin)} ({fmt_dur(dropin - now)}) [{fmt_utc(dropin)}]")
+    else:
+        print("Timer:     (not scheduled)")
+    live_mismatch = (
+        live_active != "active"
+        or live_ufs != "enabled"
+        or (dropin is not None and (live_elapse is None or abs(dropin - live_elapse) > SCHEDULE_DIFF_THRESHOLD))
+    )
+    if live_mismatch:
+        print(
+            f"Live unit: active={live_active}, enabled={live_ufs}, "
+            f"next={fmt_local(live_elapse) if live_elapse else '-'}"
+        )
+    if target is not None and (dropin is None or abs(target - dropin) > SCHEDULE_DIFF_THRESHOLD):
+        print(f"Computed:  {fmt_local(target)} ({fmt_dur(target - now)}) [differs from timer]")
+    print()
+
+    for tool in ("agyr", "codexr"):
+        rows = [d for d in details if d["tool"] == tool]
+        print(f"=== {tool} ({len(rows)} slot(s)) ===")
+        for d in rows:
+            mark = "!!" if d["locked"] else "  "
+            pct_s = "off" if d["pct"] == -1 else (f"{d['pct']}%" if d["pct"] >= 0 else "?")
+            rst_s = fmt_local(d["reset"]) if d["reset"] > 0 else "-"
+            next_s = f"{fmt_local(d['target'])} ({fmt_dur(d['target'] - now)})" if d["target"] > now else "DUE NOW"
+            extra = f"fails={d['fails']}" if d["fails"] > 0 else ""
+            print(f"  {mark} {d['name']:<16} 5h={pct_s:<4} reset={rst_s:<23} {d['reason']:<20} next={next_s} {extra}".rstrip())
+        print()
+
+    if LOG_FILE.is_file():
+        try:
+            lines = LOG_FILE.read_text(encoding="utf-8").splitlines()[-10:]
+        except OSError:
+            lines = []
+        if lines:
+            print("=== recent log ===")
+            for ln in lines:
+                print(f"  {ln}")
+    return 0
+
+
+def render_units(agy_home: Path, codex_home: Path, hook_bin: Path) -> dict[str, str]:
+    agy_state = agy_home.expanduser().resolve() / "accounts/state.json"
+    codex_state = codex_home.expanduser().resolve() / "accounts/state.json"
+    path_lines = [f"PathChanged={st_path}" for st_path in dict.fromkeys([str(agy_state), str(codex_state)])]
+    paths_block = "\n".join(path_lines)
+    # Cover both tools' list/test timeouts + kill/scope-stop grace + rearm/retry calls.
+    run_timeout = 2 * (REFRESH_TIMEOUT_SECONDS + TEST_TIMEOUT_SECONDS + 60) + 240
+    watch_timeout = run_timeout + 180
+    return {
+        RUN_SERVICE_NAME: (
+            "[Unit]\n"
+            "Description=Run agyr/codexr reset hook after the next 5h reset batch\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={hook_bin} run\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+            f"TimeoutStartSec={run_timeout}\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+        ),
+        TIMER_NAME: (
+            "[Unit]\n"
+            "Description=One-shot timer scheduled just after the next agyr/codexr 5h reset\n"
+            "\n"
+            "[Timer]\n"
+            "AccuracySec=5s\n"
+            "Persistent=true\n"
+            f"Unit={RUN_SERVICE_NAME}\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        ),
+        WATCH_PATH_NAME: (
+            "[Unit]\n"
+            "Description=Reschedule acct-reset-hook when agyr or codexr state.json changes\n"
+            "\n"
+            "[Path]\n"
+            f"{paths_block}\n"
+            f"Unit={WATCH_SERVICE_NAME}\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=paths.target\n"
+        ),
+        WATCH_SERVICE_NAME: (
+            "[Unit]\n"
+            "Description=Recalculate next acct-reset-hook wakeup (local only, 0 tokens)\n"
+            "StartLimitIntervalSec=0\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={hook_bin} schedule --debounce 2\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+            f"TimeoutStartSec={watch_timeout}\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+        ),
+        STARTUP_SERVICE_NAME: (
+            "[Unit]\n"
+            "Description=Reconcile acct-reset-hook timer on user-manager start (local only, 0 tokens)\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={hook_bin} schedule\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+            "TimeoutStartSec=240\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        ),
+        REARM_RETRY_SERVICE_NAME: (
+            "[Unit]\n"
+            "Description=Retry acct-reset-hook timer reconciliation after a failure\n"
+            "StartLimitIntervalSec=0\n"
+            "\n"
+            "[Service]\n"
+            "Type=exec\n"
+            f"ExecStart={hook_bin} schedule\n"
+            "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+            "Restart=on-failure\n"
+            f"RestartSec={REARM_RETRY_SECONDS}s\n"
+            "TimeoutStartSec=240\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+        ),
+    }
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    if sys.platform == "win32":
+        print("auto5h requires Linux systemd --user", file=sys.stderr)
+        return 1
+    if not SYSTEMCTL_ENV_OVERRIDE and shutil.which(SYSTEMCTL_BIN) is None:
+        print("auto5h: systemctl not found", file=sys.stderr)
+        return 1
+
+    # Merge the calling tool's resolved paths while preserving the other tool's saved paths.
+    paths = load_paths_config()
+    if args.tool == "agyr":
+        paths["agy_home"] = str(AGY_HOME)
+        if args.bin:
+            paths["agyr_bin"] = str(Path(args.bin).expanduser().resolve())
+    elif args.tool == "codexr":
+        paths["codex_home"] = str(CODEX_HOME)
+        if args.bin:
+            paths["codexr_bin"] = str(Path(args.bin).expanduser().resolve())
+    else:
+        paths.setdefault("agy_home", str(AGY_HOME))
+        paths.setdefault("codex_home", str(CODEX_HOME))
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(PATHS_FILE, json.dumps(paths, indent=2, sort_keys=True) + "\n", 0o600)
+
+    agy_home = Path(paths.get("agy_home") or str(AGY_HOME))
+    codex_home = Path(paths.get("codex_home") or str(CODEX_HOME))
+    TOOLS["agyr"]["accts_dir"] = agy_home / "accounts"
+    TOOLS["agyr"]["state_file"] = agy_home / "accounts/state.json"
+    TOOLS["codexr"]["accts_dir"] = codex_home / "accounts"
+    TOOLS["codexr"]["state_file"] = codex_home / "accounts/state.json"
+
+    # Install a stable copy of this script to INSTALL_BIN.
+    src_script = Path(__file__).resolve()
+    if src_script != INSTALL_BIN.resolve():
+        INSTALL_BIN.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(INSTALL_BIN, src_script.read_text(encoding="utf-8"), 0o755)
+    elif INSTALL_BIN.exists():
+        os.chmod(INSTALL_BIN, 0o755)
+
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    for name, content in render_units(agy_home, codex_home, INSTALL_BIN).items():
+        atomic_write_text(UNIT_DIR / name, content, 0o644)
+
+    r_reload = systemctl_user("daemon-reload")
+    r_watch_en = systemctl_user("enable", "--now", WATCH_PATH_NAME)
+    r_start_en = systemctl_user("enable", STARTUP_SERVICE_NAME)
+    if r_reload.returncode != 0 or r_watch_en.returncode != 0 or r_start_en.returncode != 0:
+        print(
+            f"auto5h: systemctl setup failed: reload={r_reload.returncode} "
+            f"watch={r_watch_en.returncode} startup={r_start_en.returncode}",
+            file=sys.stderr,
+        )
+        return 1
+
+    fh = acquire_lock(blocking=True)
+    try:
+        hook_state = load_hook_state()
+        target, _ = compute_next_epoch(hook_state, now_epoch())
+        ok = apply_timer_schedule(target, hook_state, force=True)
+    finally:
+        if fh is not None:
+            fh.close()
+    if not ok:
+        return 1
+    print(f"auto5h enabled (script: {INSTALL_BIN})")
+    return cmd_status(args)
+
+
+def cmd_disable(_args: argparse.Namespace) -> int:
+    ok = True
+    # 1. Stop/disable trigger units first so nothing new starts.
+    for unit in (TIMER_NAME, WATCH_PATH_NAME, STARTUP_SERVICE_NAME):
+        r_stop = systemctl_user("stop", unit)
+        r_dis = systemctl_user("disable", unit)
+        if r_stop.returncode != 0 or r_dis.returncode != 0:
+            ok = False
+    # 2. Stop in-flight services so none can rearm the timer after we clear it.
+    for svc in (RUN_SERVICE_NAME, WATCH_SERVICE_NAME, STARTUP_SERVICE_NAME, REARM_RETRY_SERVICE_NAME):
+        r_stop = systemctl_user("stop", svc)
+        if r_stop.returncode != 0:
+            ok = False
+    # 3. Clear drop-in and timer state under hook.lock.
+    fh = acquire_lock(blocking=True)
+    try:
+        if TIMER_DROPIN_FILE.exists():
+            try:
+                TIMER_DROPIN_FILE.unlink()
+            except OSError:
+                ok = False
+        r_reload = systemctl_user("daemon-reload")
+        r_stop_t = systemctl_user("stop", TIMER_NAME)
+        r_dis_t = systemctl_user("disable", TIMER_NAME)
+        active_after, ufs_after, _ = query_live_timer()
+        if (
+            r_reload.returncode != 0
+            or r_stop_t.returncode != 0
+            or r_dis_t.returncode != 0
+            or active_after not in ("inactive", "dead", "failed")
+            or ufs_after not in ("disabled", "static", "indirect", "not-found", "")
+        ):
+            ok = False
+        try:
+            hook_state = load_hook_state()
+            hook_state["scheduled_epoch"] = 0
+            save_hook_state(hook_state)
+        except OSError:
+            ok = False
+    finally:
+        if fh is not None:
+            fh.close()
+    print("auto5h disabled" if ok else "auto5h disabled with warnings")
+    return 0 if ok else 1
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    rc = cmd_disable(args)
+    for name in (
+        RUN_SERVICE_NAME,
+        TIMER_NAME,
+        WATCH_PATH_NAME,
+        WATCH_SERVICE_NAME,
+        STARTUP_SERVICE_NAME,
+        REARM_RETRY_SERVICE_NAME,
+    ):
+        p = UNIT_DIR / name
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                rc = 1
+    if TIMER_DROPIN_DIR.exists():
+        try:
+            shutil.rmtree(TIMER_DROPIN_DIR)
+        except OSError:
+            rc = 1
+    if PATHS_FILE.exists():
+        try:
+            PATHS_FILE.unlink()
+        except OSError:
+            rc = 1
+    if INSTALL_BIN.exists():
+        try:
+            INSTALL_BIN.unlink()
+        except OSError:
+            rc = 1
+    systemctl_user("daemon-reload")
+    print(f"auto5h uninstalled (logs kept in {STATE_DIR})")
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Dynamic reset hook for agyr and codexr 5h windows.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("install", help="Install/enable auto5h systemd user units and arm the timer.")
+    pi.add_argument("--tool", choices=("agyr", "codexr"), help="Calling CLI tool (preserves the other tool's config).")
+    pi.add_argument("--bin", help="Path to the calling CLI wrapper.")
+    pi.set_defaults(func=cmd_install)
+
+    pd = sub.add_parser("disable", help="Stop and disable auto5h systemd user units.")
+    pd.set_defaults(func=cmd_disable)
+
+    pu = sub.add_parser("uninstall", help="Disable and remove auto5h units and installed hook script.")
+    pu.set_defaults(func=cmd_uninstall)
+
+    ps = sub.add_parser("schedule", help="Recompute and update the one-shot systemd timer.")
+    ps.add_argument("--debounce", type=float, default=0.0, help="Sleep seconds before reading state.")
+    ps.add_argument("--force", action="store_true", help="Rewrite timer drop-in even if unchanged.")
+    ps.add_argument("--no-wait", action="store_true", help="Exit 0 immediately if another instance holds the lock.")
+    ps.add_argument("--dry-run", action="store_true", help="Print what would be scheduled.")
+    ps.set_defaults(func=cmd_schedule)
+
+    pr = sub.add_parser("run", help="Check due accounts, run agyr/codexr test, and schedule next run.")
+    pr.add_argument("--tool", choices=("agyr", "codexr"), help="Run only one tool.")
+    pr.add_argument("--dry-run", action="store_true", help="Do not call agyr/codexr or modify state/timer.")
+    pr.set_defaults(func=cmd_run)
+
+    pst = sub.add_parser("status", help="Show scheduled run time and per-account status.")
+    pst.set_defaults(func=cmd_status)
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
