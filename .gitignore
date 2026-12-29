@@ -2,3 +2,5 @@
 .agy-sessions/
 .codex-sessions/
 .agents/
+__pycache__/
+*.pyc
