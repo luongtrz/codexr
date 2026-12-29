@@ -652,23 +652,27 @@ measure_one() {
     return 1
   fi
 
-  cp "$src" "$home/auth.json"
+  # Copy once into an immutable snapshot (.auth.orig), then seed the probe copy from it so a concurrent refresh cannot
+  # straddle two reads of $src.
+  cp "$src" "$home/.auth.orig"
+  chmod 600 "$home/.auth.orig"
+  cp "$home/.auth.orig" "$home/auth.json"
   chmod 600 "$home/auth.json"
 
   "$PROBE_FN" "$home" "$home" "$name" >"$out" 2>/dev/null || rc=$?
 
-  # codex refreshed the login during the probe: keep the new tokens. Refresh tokens are single-use, so the new login goes to the
-  # slot of the same identity AND, when the login in use is still exactly the copy that was probed (nobody refreshed or
-  # switched it meanwhile), to the login in use; otherwise that file would keep a used-up refresh token.
-  if [ -s "$home/auth.json" ] && ! cmp -s "$home/auth.json" "$src" 2>/dev/null; then
+  # codex refreshed the login during the probe: keep the new tokens. Compare against the immutable input copy (.auth.orig)
+  # rather than live $src, and under the lock write back only if the target still equals .auth.orig so a concurrent refresh
+  # is never overwritten with a spent token.
+  if [ -s "$home/auth.json" ] && ! cmp -s "$home/auth.json" "$home/.auth.orig" 2>/dev/null; then
     local newid
     newid="$(ident_of "$home/auth.json")"
     lock_acquire
     if [ -n "$newid" ]; then
-      if [ -f "$ACCTS/$name.json" ] && [ "$(ident_of "$ACCTS/$name.json")" = "$newid" ]; then
+      if [ -f "$ACCTS/$name.json" ] && cmp -s "$ACCTS/$name.json" "$home/.auth.orig" && [ "$(ident_of "$ACCTS/$name.json")" = "$newid" ]; then
         atomic_cp "$home/auth.json" "$ACCTS/$name.json"
       fi
-      if [ -f "$AUTH" ] && cmp -s "$AUTH" "$src" && [ "$(ident_of "$AUTH")" = "$newid" ]; then
+      if [ -f "$AUTH" ] && cmp -s "$AUTH" "$home/.auth.orig" && [ "$(ident_of "$AUTH")" = "$newid" ]; then
         atomic_cp "$home/auth.json" "$AUTH"
       fi
     fi
@@ -1361,6 +1365,48 @@ cmd_forget() {
   daemon_reload
 }
 
+# auto5h: manage the event-driven 5-hour quota renewal hook (systemd --user, Linux).
+cmd_auto5h() {
+  local action="${1:-on}"
+  [ $# -eq 0 ] || shift
+  if [ "$ON_WINDOWS" = 1 ]; then
+    die "auto5h requires Linux systemd --user; on Windows run 'codexr test' or use Task Scheduler" 1
+  fi
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for 'codexr auto5h'" 1
+  local hook="$SELF_DIR/../auto5h/acct-reset-hook"
+  [ -f "$hook" ] || die "auto5h hook not found: $hook" 1
+
+  local bin_path
+  bin_path="$(command -v codexr 2>/dev/null || echo "$SELF_DIR/codexr")"
+  case "$action" in
+    on|enable)
+      [ $# -eq 0 ] || die "usage: codexr auto5h [on|off|status|run|schedule|uninstall]" 2
+      exec python3 "$hook" install --tool codexr --bin "$bin_path"
+      ;;
+    off|disable)
+      [ $# -eq 0 ] || die "usage: codexr auto5h off" 2
+      exec python3 "$hook" disable
+      ;;
+    uninstall)
+      [ $# -eq 0 ] || die "usage: codexr auto5h uninstall" 2
+      exec python3 "$hook" uninstall
+      ;;
+    status)
+      [ $# -eq 0 ] || die "usage: codexr auto5h status" 2
+      exec python3 "$hook" status
+      ;;
+    run)
+      exec python3 "$hook" run "$@"
+      ;;
+    schedule)
+      exec python3 "$hook" schedule "$@"
+      ;;
+    *)
+      die "usage: codexr auto5h [on|off|status|run|schedule|uninstall]" 2
+      ;;
+  esac
+}
+
 usage() {
   cat <<EOF
 codexr — rotate between multiple OpenAI codex (ChatGPT) accounts
@@ -1382,6 +1428,7 @@ Commands:
   cooldown <name> [time]   Mark an account as out of quota (no duration = probe the quota)
   clear <name>             Remove an account's cooldown
   test [name...]           Send "Hi" to every account (uses a little real quota) to start each 5-hour window
+  auto5h [action]          Enable/manage automatic 5h renewal hook (on|off|status|run|schedule|uninstall)
   forget [-f]              Drop the login in use locally, so 'codexr' asks for a new login
   share                    Make every account see every session (use, rotate and run do this already)
   sync                     Internal: write the live login back into its slot
@@ -1612,6 +1659,25 @@ Usage: codexr help [<command>]
 Show the overview, or the details of one command. 'codexr <command> --help' works too.
 EOF
       ;;
+    auto5h) cat <<'EOF'
+Usage: codexr auto5h [on|off|status|run|schedule|uninstall]
+
+Enable and manage the shared event-driven 5-hour window renewal hook (Linux systemd --user; no 60s polling).
+It reads reset timestamps from codexr (and agyr if installed) state.json files, schedules a one-shot timer 90s
+after each reset batch (slots within 5 minutes share one run), refreshes quota with 'list' (0 tokens) first, and
+runs 'codexr test' and 'agyr test' (Gemini only, including locked accounts) only when needed.
+
+Actions:
+  on, enable   (default) install ~/.local/bin/acct-reset-hook and systemd user units, enable watch/startup, arm timer
+  off, disable stop and disable all auto5h units
+  status       show live timer, unit states, per-account schedule, and recent log lines
+  run          run due checks now (supports --dry-run, --tool agyr|codexr)
+  schedule     recompute and arm the timer now (supports --dry-run, --force)
+  uninstall    disable and remove units, config, and ~/.local/bin/acct-reset-hook (keeps logs)
+
+Logs: ~/.local/state/acct-reset-hook/hook.log   Config: ~/.config/acct-reset-hook/paths.json
+EOF
+      ;;
     *) echo "codexr: no such command '$1'" >&2; usage >&2; return 2 ;;
   esac
 }
@@ -1640,6 +1706,7 @@ main() {
     del|rm) cmd_del "$@" ;;
     forget) cmd_forget "$@" ;;
     test) cmd_test "$@" ;;
+    auto5h) cmd_auto5h "$@" ;;
     list|ls) cmd_list "$@" ;;
     active) cmd_active "$@" ;;
     cooldown) cmd_cooldown "$@" ;;

@@ -36,6 +36,7 @@ The install scripts only create symlinks or wrappers; they never log in or read 
 ### Repository layout
 
 - `bin/`: the three entry-point commands (`codexr`, `codex-run`, `codex-task`), free of platform-specific code.
+- `auto5h/`: event-driven 5-hour renewal hook (`acct-reset-hook` and `README.md`) invoked by `codexr auto5h`.
 - `lib/`: shared defaults (`defaults.sh`, defining default model `gpt-6.2-sol` and reasoning effort `xhigh`).
 - `install.sh`: unified root installer (auto-detects OS via `uname -s`).
 - `platforms/linux/`: `platform.sh` (Linux invocation layer: `setsid`, detached execution) and `install.sh` (symlink installer).
@@ -109,6 +110,7 @@ codexr del <name>               # permanently delete slot <name> (alias: rm; rem
 codexr swapui <n1> <n2>         # swap UI display order of two accounts in codexr list without affecting codexr next rotation
 codexr swapui --reset           # restore default weekly reset display order in codexr list
 codexr test [-w] [name...]      # send "Hi" to accounts (1 real request each) to start 5-hour window (spends real quota)
+codexr auto5h [action]          # enable/manage automatic 5h renewal hook (on|off|status|run|schedule|uninstall; Linux)
 codexr forget [-f]              # drop current local login to sign in to another account; refuses if unsaved (-f to force)
 codexr run [codex args]         # start codex with selected account (defaults to model gpt-6.2-sol, reasoning effort xhigh)
 codexr [codex args]             # shorthand for `codexr run [codex args]` (bare `codexr` launches interactive codex)
@@ -226,6 +228,27 @@ Measured at 05/10/2026 02:19 PM   (CODEX 5H = before>after; RESETS = end of the 
   - `-w`, `--wide`: disables responsive table formatting to print full column widths.
 - **Environment:** `CODEXR_TEST_TIMEOUT` (seconds per account, default 120), `CODEXR_TEST_EFFORT` (reasoning effort, default `low`).
 - **Exit codes:** `0` if all tested accounts answered successfully, `1` if any account failed.
+
+## `codexr auto5h`: automatic 5-hour window renewal (Linux)
+
+```bash
+codexr auto5h              # enable (default): install ~/.local/bin/acct-reset-hook & systemd --user units, arm timer
+codexr auto5h status       # show live timer, unit states, per-account schedule, and recent log lines
+codexr auto5h run --dry-run
+codexr auto5h schedule     # recompute timer manually
+codexr auto5h off          # stop and disable all auto5h units
+codexr auto5h uninstall    # disable and remove units, config, and ~/.local/bin/acct-reset-hook (keeps logs)
+```
+
+`auto5h/acct-reset-hook` is an event-driven hook shared with `agyr` (no 60s polling):
+
+- Reads reset timestamps from `codexr` (`$CODEX_HOME/accounts/state.json`) and `agyr` (`$AGY_HOME/accounts/state.json`) and schedules a one-shot `acct-reset-hook.timer` `90s` (`ACCT_HOOK_GRACE`) after the next reset (`Persistent=true` catches up after sleep/reboot).
+- Clusters slots due within `5 minutes` (`ACCT_HOOK_BATCH_CLUSTER=300`) of the earliest due slot into one run.
+- Watches both `state.json` files via `acct-reset-hook-watch.path` (`PathChanged=`) and reconciles on user-manager start via `acct-reset-hook-startup.service` (`default.target`), blocking on `hook.lock` so events during a run are never dropped.
+- Refreshes quota via `list` (0 tokens) first, skips active `< 100%` windows, cooldowns, and exhausted weekly windows, then runs `codexr test` and `agyr test` (Gemini only, never `-w`, including locked accounts) inside file-backed output capture and a transient `systemd-run --user --scope` when available.
+- Requires a fresh post-test quota snapshot strictly after the pre-test `list` timestamp before marking a window started; applies exponential backoff (`15m → 4h` on failure, `30m → 4h` on non-advancing reset or still-exhausted weekly limit) and schedules a delayed retry if rearming the timer fails.
+- Writes paths to `~/.config/acct-reset-hook/paths.json` (preserving the other tool's entry) and logs to `~/.local/state/acct-reset-hook/hook.log`.
+- Requires Linux `systemd --user` and `python3` (Windows is unsupported). Override wrapper paths with `ACCT_HOOK_CODEXR_BIN` / `ACCT_HOOK_AGYR_BIN` (not `CODEXR_BIN` / `AGY_BIN`). See [auto5h/README.md](../auto5h/README.md).
 
 ## Deleting an account slot (`codexr del`, alias `rm`)
 

@@ -84,6 +84,7 @@ codexr next [-v]             # Print ready account whose weekly limit resets soo
 codexr cooldown <name> [t]   # Mark an account as out of quota (no duration = probe quota via app-server)
 codexr clear <name>          # Remove an account's cooldown
 codexr test [name...]        # Send "Hi" to every account (uses real quota) to start each 5-hour window
+codexr auto5h [action]       # Enable/manage event-driven 5h renewal hook (on|off|status|run|schedule|uninstall; Linux)
 codexr forget [-f]           # Drop login in use locally ($CODEX_HOME/auth.json), so codex asks for login
 codexr sync                  # Internal: write the live login back into its slot
 codexr help [command]        # Overview or details of one command
@@ -167,6 +168,7 @@ For complete setup instructions, see:
 ## Repository Layout
 
 - `bin/`: `codexr`, `codex-run`, `codex-task` executables.
+- `auto5h/`: Event-driven 5-hour renewal hook (`acct-reset-hook`, shared with `agyr` via `systemd --user`; see [auto5h/README.md](auto5h/README.md)).
 - `lib/`: Shared defaults (`defaults.sh`).
 - `install.sh`: Unified installer (supports both local execution and `curl ... | bash` piping).
 - `platforms/linux/`: Linux platform backend and install script.
