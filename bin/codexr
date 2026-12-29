@@ -636,8 +636,8 @@ quota_fetch() {
 
 measure_one() {
   local name="$1" out="$2" act="${3:-}" home src rc=0
-  home="$(mktemp -d "$ACCTS/.probe.XXXXXX")"
-  chmod 700 "$home"
+  home="$(mktemp -d "$ACCTS/.probe.XXXXXX")" || return 1
+  chmod 700 "$home" || { rm -rf "$home"; return 1; }
   trap 'rm -rf "$home"' EXIT INT TERM
 
   if [ "$name" = "$act" ] && [ -n "${LIVE_SNAP:-}" ]; then
@@ -653,11 +653,14 @@ measure_one() {
   fi
 
   # Copy once into an immutable snapshot (.auth.orig), then seed the probe copy from it so a concurrent refresh cannot
-  # straddle two reads of $src.
-  cp "$src" "$home/.auth.orig"
-  chmod 600 "$home/.auth.orig"
-  cp "$home/.auth.orig" "$home/auth.json"
-  chmod 600 "$home/auth.json"
+  # straddle two reads of $src. Guard every step explicitly because cmd_cooldown runs measure_one inside `if (...)`, which
+  # disables `set -e`.
+  if ! cp "$src" "$home/.auth.orig" || ! chmod 600 "$home/.auth.orig" \
+    || ! cp "$home/.auth.orig" "$home/auth.json" || ! chmod 600 "$home/auth.json"; then
+    rm -rf "$home"
+    trap - EXIT INT TERM
+    return 1
+  fi
 
   "$PROBE_FN" "$home" "$home" "$name" >"$out" 2>/dev/null || rc=$?
 
