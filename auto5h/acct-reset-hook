@@ -55,6 +55,8 @@ INSTALL_BIN = Path(os.environ.get("ACCT_HOOK_INSTALL_BIN", str(HOME / ".local/bi
 STATE_DIR = Path(os.environ.get("ACCT_HOOK_STATE_DIR", str(HOME / ".local/state/acct-reset-hook")))
 HOOK_STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "hook.lock"
+DISABLED_FILE = STATE_DIR / "disabled"
+SCOPES_DIR = STATE_DIR / "scopes"
 LOG_FILE = STATE_DIR / "hook.log"
 
 UNIT_DIR = Path(os.environ.get("ACCT_HOOK_UNIT_DIR", str(HOME / ".config/systemd/user")))
@@ -64,6 +66,10 @@ WATCH_PATH_NAME = "acct-reset-hook-watch.path"
 WATCH_SERVICE_NAME = "acct-reset-hook-watch.service"
 STARTUP_SERVICE_NAME = "acct-reset-hook-startup.service"
 REARM_RETRY_SERVICE_NAME = "acct-reset-hook-retry.service"
+LEGACY_RETRY_UNITS = (
+    "acct-reset-hook-rearm-retry.timer",
+    "acct-reset-hook-rearm-retry.service",
+)
 TIMER_DROPIN_DIR = UNIT_DIR / f"{TIMER_NAME}.d"
 TIMER_DROPIN_FILE = TIMER_DROPIN_DIR / "next.conf"
 
@@ -126,21 +132,25 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
+def norm_abs_path(raw: str) -> str:
+    return str(Path(raw).expanduser().resolve())
+
+
 def load_paths_config() -> dict[str, str]:
     raw = load_json(PATHS_FILE)
     out: dict[str, str] = {}
     for key in ("agy_home", "codex_home", "agyr_bin", "codexr_bin"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
-            out[key] = val.strip()
+            out[key] = norm_abs_path(val.strip())
     return out
 
 
 _SAVED_PATHS = load_paths_config()
-AGY_HOME = Path(os.environ.get("AGY_HOME") or _SAVED_PATHS.get("agy_home") or str(HOME / ".gemini/antigravity-cli")).expanduser().resolve()
-CODEX_HOME = Path(os.environ.get("CODEX_HOME") or _SAVED_PATHS.get("codex_home") or str(HOME / ".codex")).expanduser().resolve()
-AGYR_BIN = os.environ.get("ACCT_HOOK_AGYR_BIN") or _SAVED_PATHS.get("agyr_bin") or str(HOME / ".local/bin/agyr")
-CODEXR_BIN = os.environ.get("ACCT_HOOK_CODEXR_BIN") or _SAVED_PATHS.get("codexr_bin") or str(HOME / ".local/bin/codexr")
+AGY_HOME = Path(norm_abs_path(os.environ.get("AGY_HOME") or _SAVED_PATHS.get("agy_home") or str(HOME / ".gemini/antigravity-cli")))
+CODEX_HOME = Path(norm_abs_path(os.environ.get("CODEX_HOME") or _SAVED_PATHS.get("codex_home") or str(HOME / ".codex")))
+AGYR_BIN = norm_abs_path(os.environ.get("ACCT_HOOK_AGYR_BIN") or _SAVED_PATHS.get("agyr_bin") or str(HOME / ".local/bin/agyr"))
+CODEXR_BIN = norm_abs_path(os.environ.get("ACCT_HOOK_CODEXR_BIN") or _SAVED_PATHS.get("codexr_bin") or str(HOME / ".local/bin/codexr"))
 
 TOOLS = {
     "agyr": {
@@ -499,6 +509,67 @@ def use_systemd_scope() -> bool:
     return (not SYSTEMCTL_ENV_OVERRIDE) and (shutil.which(SYSTEMD_RUN_BIN) is not None)
 
 
+def unit_load_and_file_state(unit: str) -> tuple[bool, str, str]:
+    """Return (query_ok, LoadState, UnitFileState) for unit."""
+    proc = systemctl_user("show", unit, "-p", "LoadState", "-p", "UnitFileState")
+    if proc.returncode != 0:
+        return False, "unknown", "unknown"
+    load_state = ""
+    ufs = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("LoadState="):
+            load_state = line.split("=", 1)[1].strip()
+        elif line.startswith("UnitFileState="):
+            ufs = line.split("=", 1)[1].strip()
+    return True, load_state, ufs
+
+
+def stop_unit_if_present(unit: str) -> bool:
+    r = systemctl_user("stop", unit)
+    if r.returncode == 0:
+        return True
+    ok, load_state, _ = unit_load_and_file_state(unit)
+    return ok and load_state == "not-found"
+
+
+def disable_unit_if_present(unit: str) -> bool:
+    r = systemctl_user("disable", unit)
+    if r.returncode == 0:
+        return True
+    ok, load_state, ufs = unit_load_and_file_state(unit)
+    return ok and (load_state == "not-found" or ufs in ("not-found", "static", "indirect", ""))
+
+
+def cleanup_legacy_retry_units() -> bool:
+    ok = True
+    for unit in LEGACY_RETRY_UNITS:
+        if not stop_unit_if_present(unit):
+            ok = False
+        systemctl_user("reset-failed", unit)
+    return ok
+
+
+def stop_tracked_scopes() -> bool:
+    if not SCOPES_DIR.is_dir():
+        return True
+    ok = True
+    try:
+        entries = list(SCOPES_DIR.iterdir())
+    except OSError:
+        return False
+    for p in entries:
+        if not p.name.endswith(".scope"):
+            continue
+        if stop_unit_if_present(p.name):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        else:
+            ok = False
+    return ok
+
+
 def run_subprocess_group(cmd: list[str], env: dict[str, str], timeout: int) -> tuple[int, str]:
     """Run cmd with file-backed output and scope/process-group timeout cleanup.
 
@@ -506,6 +577,7 @@ def run_subprocess_group(cmd: list[str], env: dict[str, str], timeout: int) -> t
     started in its own session (e.g. setsid) outlives the wrapper briefly.
     """
     scope_unit = ""
+    scope_marker: Path | None = None
     launch_cmd = list(cmd)
     if use_systemd_scope():
         scope_unit = f"acct-reset-hook-cmd-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -519,6 +591,13 @@ def run_subprocess_group(cmd: list[str], env: dict[str, str], timeout: int) -> t
             "--",
             *cmd,
         ]
+        try:
+            SCOPES_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(SCOPES_DIR, 0o700)
+            scope_marker = SCOPES_DIR / f"{scope_unit}.scope"
+            scope_marker.touch()
+        except OSError:
+            scope_marker = None
 
     fd, out_path = tempfile.mkstemp(prefix=".acct-hook-out.")
     out_file = os.fdopen(fd, "w+", encoding="utf-8", errors="replace")
@@ -567,6 +646,11 @@ def run_subprocess_group(cmd: list[str], env: dict[str, str], timeout: int) -> t
             out = (out + "\n" + suffix).strip()
         return rc, out
     finally:
+        if scope_marker is not None:
+            try:
+                scope_marker.unlink()
+            except OSError:
+                pass
         out_file.close()
         try:
             os.unlink(out_path)
@@ -724,7 +808,7 @@ def query_live_timer() -> tuple[str, str, int | None]:
 
 def schedule_rearm_retry() -> None:
     """Start the dedicated retry service (Restart=on-failure, RestartSec=120s) when arming fails."""
-    if SYSTEMCTL_ENV_OVERRIDE:
+    if SYSTEMCTL_ENV_OVERRIDE or DISABLED_FILE.exists():
         return
     r = systemctl_user("start", "--no-block", REARM_RETRY_SERVICE_NAME)
     if r.returncode != 0:
@@ -733,6 +817,9 @@ def schedule_rearm_retry() -> None:
 
 def apply_timer_schedule(target_epoch: int | None, hook_state: dict[str, Any], *, force: bool = False) -> bool:
     """Write timer drop-in and reload/enable/restart timer; return True if verified."""
+    if target_epoch is not None and DISABLED_FILE.exists():
+        log("auto5h is disabled; skipping timer arm")
+        return True
     current_dropin = read_dropin_epoch()
     live_active, live_ufs, live_elapse = query_live_timer()
 
@@ -882,6 +969,8 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     try:
         if args.debounce > 0:
             time.sleep(args.debounce)
+        if not args.dry_run and DISABLED_FILE.exists():
+            return 0
         now = now_epoch()
         hook_state = load_hook_state()
         target, _ = compute_next_epoch(hook_state, now)
@@ -1035,9 +1124,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     summary_parts: list[str] = []
     any_error = False
     try:
+        if not args.dry_run and DISABLED_FILE.exists():
+            log("auto5h is disabled; skipping run")
+            return 0
         try:
             hook_state = load_hook_state()
             for tool in ("agyr", "codexr"):
+                if not args.dry_run and DISABLED_FILE.exists():
+                    log("auto5h was disabled mid-run; stopping before next tool")
+                    break
                 if args.tool and args.tool != tool:
                     continue
                 try:
@@ -1069,13 +1164,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     log(f"cleanup/save error before rearm: {exc!r}")
                 try:
-                    now = now_epoch()
-                    target, _ = compute_next_epoch(hook_state, now)
-                    sched_ok = apply_timer_schedule(target, hook_state, force=False)
+                    if DISABLED_FILE.exists():
+                        log("auto5h is disabled; skipping timer rearm")
+                    else:
+                        now = now_epoch()
+                        target, _ = compute_next_epoch(hook_state, now)
+                        sched_ok = apply_timer_schedule(target, hook_state, force=False)
                 except Exception as exc:
-                    sched_ok = False
-                    log(f"FAILED rearming timer: {exc!r}")
-                    schedule_rearm_retry()
+                    if not DISABLED_FILE.exists():
+                        sched_ok = False
+                        log(f"FAILED rearming timer: {exc!r}")
+                        schedule_rearm_retry()
 
         if not args.dry_run and summary_parts:
             notify(
@@ -1101,6 +1200,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
     live_active, live_ufs, live_elapse = query_live_timer()
 
     print(f"Now:       {fmt_local(now)}")
+    if DISABLED_FILE.exists():
+        print("State:     DISABLED (run `agyr auto5h` or `codexr auto5h` to re-enable)")
     if dropin is not None:
         print(f"Timer:     {fmt_local(dropin)} ({fmt_dur(dropin - now)}) [{fmt_utc(dropin)}]")
     else:
@@ -1160,6 +1261,8 @@ def render_units(agy_home: Path, codex_home: Path, hook_bin: Path) -> dict[str, 
             "Type=oneshot\n"
             f"ExecStart={hook_bin} run\n"
             "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+            f"Environment=ACCT_HOOK_REFRESH_TIMEOUT={REFRESH_TIMEOUT_SECONDS}\n"
+            f"Environment=ACCT_HOOK_TEST_TIMEOUT={TEST_TIMEOUT_SECONDS}\n"
             f"TimeoutStartSec={run_timeout}\n"
             "StandardOutput=journal\n"
             "StandardError=journal\n"
@@ -1226,7 +1329,8 @@ def render_units(agy_home: Path, codex_home: Path, hook_bin: Path) -> dict[str, 
             "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
             "Restart=on-failure\n"
             f"RestartSec={REARM_RETRY_SECONDS}s\n"
-            "TimeoutStartSec=240\n"
+            "TimeoutStartSec=60\n"
+            f"RuntimeMaxSec={watch_timeout}\n"
             "StandardOutput=journal\n"
             "StandardError=journal\n"
         ),
@@ -1241,19 +1345,21 @@ def cmd_install(args: argparse.Namespace) -> int:
         print("auto5h: systemctl not found", file=sys.stderr)
         return 1
 
-    # Merge the calling tool's resolved paths while preserving the other tool's saved paths.
+    # Merge the calling tool's resolved paths while preserving and normalizing the other tool's saved paths.
     paths = load_paths_config()
     if args.tool == "agyr":
         paths["agy_home"] = str(AGY_HOME)
         if args.bin:
-            paths["agyr_bin"] = str(Path(args.bin).expanduser().resolve())
+            paths["agyr_bin"] = norm_abs_path(args.bin)
     elif args.tool == "codexr":
         paths["codex_home"] = str(CODEX_HOME)
         if args.bin:
-            paths["codexr_bin"] = str(Path(args.bin).expanduser().resolve())
+            paths["codexr_bin"] = norm_abs_path(args.bin)
     else:
         paths.setdefault("agy_home", str(AGY_HOME))
         paths.setdefault("codex_home", str(CODEX_HOME))
+    for key in list(paths):
+        paths[key] = norm_abs_path(paths[key])
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(PATHS_FILE, json.dumps(paths, indent=2, sort_keys=True) + "\n", 0o600)
 
@@ -1276,6 +1382,8 @@ def cmd_install(args: argparse.Namespace) -> int:
     for name, content in render_units(agy_home, codex_home, INSTALL_BIN).items():
         atomic_write_text(UNIT_DIR / name, content, 0o644)
 
+    cleanup_legacy_retry_units()
+
     r_reload = systemctl_user("daemon-reload")
     r_watch_en = systemctl_user("enable", "--now", WATCH_PATH_NAME)
     r_start_en = systemctl_user("enable", STARTUP_SERVICE_NAME)
@@ -1289,6 +1397,10 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     fh = acquire_lock(blocking=True)
     try:
+        try:
+            DISABLED_FILE.unlink()
+        except FileNotFoundError:
+            pass
         hook_state = load_hook_state()
         target, _ = compute_next_epoch(hook_state, now_epoch())
         ok = apply_timer_schedule(target, hook_state, force=True)
@@ -1303,33 +1415,44 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_disable(_args: argparse.Namespace) -> int:
     ok = True
+    # 0. Persist disabled marker FIRST so any waiting/racing run or schedule refuses to rearm.
+    try:
+        ensure_state_dir()
+        atomic_write_text(DISABLED_FILE, f"{now_epoch()}\n", 0o600)
+    except OSError:
+        ok = False
     # 1. Stop/disable trigger units first so nothing new starts.
     for unit in (TIMER_NAME, WATCH_PATH_NAME, STARTUP_SERVICE_NAME):
-        r_stop = systemctl_user("stop", unit)
-        r_dis = systemctl_user("disable", unit)
-        if r_stop.returncode != 0 or r_dis.returncode != 0:
+        if not stop_unit_if_present(unit):
             ok = False
-    # 2. Stop in-flight services so none can rearm the timer after we clear it.
+        if not disable_unit_if_present(unit):
+            ok = False
+    if not cleanup_legacy_retry_units():
+        ok = False
+    # 2. Stop in-flight services and any scoped child commands.
     for svc in (RUN_SERVICE_NAME, WATCH_SERVICE_NAME, STARTUP_SERVICE_NAME, REARM_RETRY_SERVICE_NAME):
-        r_stop = systemctl_user("stop", svc)
-        if r_stop.returncode != 0:
+        if not stop_unit_if_present(svc):
             ok = False
-    # 3. Clear drop-in and timer state under hook.lock.
+    if not stop_tracked_scopes():
+        ok = False
+    # 3. Clear drop-in and timer state under hook.lock (re-stopping any scope spawned in the race window).
     fh = acquire_lock(blocking=True)
     try:
+        if not stop_tracked_scopes():
+            ok = False
         if TIMER_DROPIN_FILE.exists():
             try:
                 TIMER_DROPIN_FILE.unlink()
             except OSError:
                 ok = False
         r_reload = systemctl_user("daemon-reload")
-        r_stop_t = systemctl_user("stop", TIMER_NAME)
-        r_dis_t = systemctl_user("disable", TIMER_NAME)
+        stop_t_ok = stop_unit_if_present(TIMER_NAME)
+        dis_t_ok = disable_unit_if_present(TIMER_NAME)
         active_after, ufs_after, _ = query_live_timer()
         if (
             r_reload.returncode != 0
-            or r_stop_t.returncode != 0
-            or r_dis_t.returncode != 0
+            or not stop_t_ok
+            or not dis_t_ok
             or active_after not in ("inactive", "dead", "failed")
             or ufs_after not in ("disabled", "static", "indirect", "not-found", "")
         ):
@@ -1378,6 +1501,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             INSTALL_BIN.unlink()
         except OSError:
             rc = 1
+    try:
+        DISABLED_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        rc = 1
     systemctl_user("daemon-reload")
     print(f"auto5h uninstalled (logs kept in {STATE_DIR})")
     return rc
