@@ -96,3 +96,12 @@ else
   fail "install.sh (piped) updates existing clone"
 fi
 has "install.sh (piped update) linked codexr answers help" "codexr" "$("$INST_LIN/piped-update/codexr" --help 2>&1 | head -1)"
+
+echo "== auto5h: reset hook scheduling (temp HOME, fake systemctl)"
+if [ "$ON_WINDOWS" = 1 ]; then
+  echo "  skip auto5h: needs systemd --user"
+elif AUTO5H_OUT="$(python3 -B "$HERE/../auto5h/test_acct_reset_hook.py" 2>&1)"; then
+  pass "auto5h scheduling tests"
+else
+  fail "auto5h scheduling tests" "$AUTO5H_OUT"
+fi

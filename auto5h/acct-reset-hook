@@ -30,7 +30,9 @@ GRACE_SECONDS = int(os.environ.get("ACCT_HOOK_GRACE", "90"))
 BATCH_CLUSTER_SECONDS = int(os.environ.get("ACCT_HOOK_BATCH_CLUSTER", "300"))
 SOON_THRESHOLD_SECONDS = 300
 ROLLING_TOLERANCE_SECONDS = 300
-RECENT_TEST_GUARD_SECONDS = 600
+RECENT_TEST_GUARD_SECONDS = 1800
+PINNED_RESET_TOLERANCE_SECONDS = 60
+PIN_CHECK_MIN_GAP_SECONDS = 10
 FIVE_HOURS_SECONDS = 18000
 FAIL_BACKOFF_BASE = 900       # 15m -> 30m -> 60m -> 2h -> 4h
 NO_MOVE_BACKOFF_BASE = 1800   # 30m -> 60m -> 2h -> 4h
@@ -337,6 +339,14 @@ def is_rolling_100pct(pct: int, reset: int, measured_at: int, now: int) -> bool:
     return reset > ref_t and abs((reset - ref_t) - FIVE_HOURS_SECONDS) <= ROLLING_TOLERANCE_SECONDS
 
 
+def reset_stayed_fixed(before: dict[str, int], after: dict[str, int]) -> bool:
+    """True when two measurements prove the 5h window is running (its reset does not follow the clock)."""
+    gap = after["measured_at"] - before["measured_at"]
+    if before["measured_at"] <= 0 or before["reset"] <= 0 or gap < PIN_CHECK_MIN_GAP_SECONDS:
+        return False
+    return abs(after["reset"] - before["reset"]) * 2 <= gap
+
+
 def evaluate_slot(
     tool: str,
     name: str,
@@ -450,9 +460,16 @@ def evaluate_slot(
             "clear_backoff": clear_backoff,
         }
 
-    # Right after a 0-token refresh, an idle account may display a freshly rolled
-    # now+5h clock at 100%; sending one "Hi" pins it if we have not just tested it.
-    if after_refresh and rolling_100 and (now - last_tested_at) > RECENT_TEST_GUARD_SECONDS:
+    # 100% with a reset of "measured_at + 5h" is ambiguous. On an idle codexr account that reset moves on every
+    # `list` (no window is running), so taking it as active would postpone the test by 5h each time. A window that
+    # just started looks the same but keeps its reset (seen on agyr even without a test). So call it due: the
+    # refresh in process_tool compares two measurements, and pinned_reset remembers a window known to run.
+    pinned_reset = as_int(acct_rec.get("pinned_reset"), 0)
+    known_pinned = pinned_reset > 0 and abs(reset - pinned_reset) <= PINNED_RESET_TOLERANCE_SECONDS
+    if rolling_100 and not known_pinned:
+        guard_until = last_tested_at + RECENT_TEST_GUARD_SECONDS if last_tested_at > 0 else 0
+        if guard_until > now:
+            return {"action": "wait", "next_at": guard_until, "reason": "recently_tested", "clear_backoff": clear_backoff}
         return {"action": "test", "next_at": now, "reason": "rolling_100pct", "clear_backoff": clear_backoff}
 
     return {"action": "wait", "next_at": reset + GRACE_SECONDS, "reason": "active_window", "clear_backoff": clear_backoff}
@@ -996,6 +1013,7 @@ def process_tool(tool: str, hook_state: dict[str, Any], dry_run: bool) -> tuple[
 
     acct_map = hook_state["accounts"].setdefault(tool, {})
     due_initial: list[str] = []
+    before_refresh: dict[str, dict[str, int]] = {}
     for name in slots:
         info = read_slot_quota(tool, tool_state, name)
         rec = as_dict(acct_map.get(name))
@@ -1006,6 +1024,7 @@ def process_tool(tool: str, hook_state: dict[str, Any], dry_run: bool) -> tuple[
             rec["fails"] = 0
         if ev["action"] == "test":
             due_initial.append(name)
+            before_refresh[name] = info
 
     if not due_initial:
         return [], [], []
@@ -1034,6 +1053,8 @@ def process_tool(tool: str, hook_state: dict[str, Any], dry_run: bool) -> tuple[
             failed_list.append(name)
             log(f"{tool}/{name}: list failed (rc={lrc}), retry in {fmt_dur(delay)}")
             continue
+        if info["pct"] == 100 and reset_stayed_fixed(before_refresh[name], info):
+            rec["pinned_reset"] = info["reset"]
         ev = evaluate_slot(tool, name, info, rec, now, after_refresh=True)
         if ev["clear_backoff"]:
             rec.pop("retry_at", None)
@@ -1094,6 +1115,7 @@ def process_tool(tool: str, hook_state: dict[str, Any], dry_run: bool) -> tuple[
                 rec["fails"] = 0
                 rec["last_success_at"] = after_now
                 rec["last_reset"] = info["reset"]
+                rec["pinned_reset"] = info["reset"]
                 rec["last_reason"] = "ok"
                 tested_ok.append(name)
                 log(f"{tool}/{name}: ok -> next reset {fmt_local(info['reset'])}")
